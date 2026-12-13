@@ -334,7 +334,7 @@ async function initApp() {
     // Background GitHub auto-sync / auto-restore on startup if configured
     setTimeout(() => {
         const gh = getStoredGitHubConfig();
-        if (navigator.onLine && gh.username && gh.repo && gh.token && !state.githubTokenExpired) {
+        if (navigator.onLine && gh && gh.username && gh.repo && gh.token && !state.githubTokenExpired) {
             connectAndSyncGitHub({ silent: true }).catch(() => {});
         }
     }, 2500);
@@ -5346,7 +5346,8 @@ function highlightSearchMatchInEditor(query) {
 let draggedTreeNodeId = null;
 let isTreeDragActive = false;
 let pendingTreeRender = false;
-let touchDragState = null;
+let pointerDragState = null;
+let suppressNextTreeClick = false;
 
 function clearTreeDragIndicators() {
     document.querySelectorAll('.tree-node.dragging, .tree-node.drag-over-top, .tree-node.drag-over-bottom, .tree-node.drag-over-inside').forEach(el => {
@@ -5359,14 +5360,61 @@ function finishTreeDragSession() {
     draggedTreeNodeId = null;
     isTreeDragActive = false;
     clearTreeDragIndicators();
-    if (touchDragState) {
-        if (touchDragState.timer) clearTimeout(touchDragState.timer);
-        if (touchDragState.ghostEl) touchDragState.ghostEl.remove();
-        touchDragState = null;
+    if (pointerDragState) {
+        if (pointerDragState.timer) clearTimeout(pointerDragState.timer);
+        if (pointerDragState.ghostEl) pointerDragState.ghostEl.remove();
+        if (pointerDragState.onMove) document.removeEventListener('mousemove', pointerDragState.onMove);
+        if (pointerDragState.onUp) document.removeEventListener('mouseup', pointerDragState.onUp);
+        pointerDragState = null;
     }
     if (pendingTreeRender) {
         pendingTreeRender = false;
         renderTree();
+    }
+}
+
+function beginTreeDragVisual(item, node, clientX, clientY) {
+    draggedTreeNodeId = node.id;
+    isTreeDragActive = true;
+    item.classList.add('dragging');
+    const ghost = document.createElement('div');
+    ghost.className = 'tree-drag-ghost';
+    ghost.textContent = node.title || 'Untitled Note';
+    ghost.style.left = `${clientX + 12}px`;
+    ghost.style.top = `${clientY - 16}px`;
+    document.body.appendChild(ghost);
+    return ghost;
+}
+
+function updateTreeDragTargetAt(clientX, clientY) {
+    if (!pointerDragState) return;
+    if (pointerDragState.ghostEl) {
+        pointerDragState.ghostEl.style.left = `${clientX + 12}px`;
+        pointerDragState.ghostEl.style.top = `${clientY - 16}px`;
+    }
+    const sourceId = pointerDragState.sourceId;
+    const hit = document.elementFromPoint(clientX, clientY);
+    const targetEl = hit ? hit.closest('.tree-node') : null;
+    if (targetEl && targetEl.dataset.id && targetEl.dataset.id !== sourceId) {
+        const targetId = targetEl.dataset.id;
+        if (!isDescendantNode(targetId, sourceId)) {
+            const targetNode = state.nodes.get(targetId);
+            const dz = computeTreeDropZone(targetEl, clientY, targetNode);
+            pointerDragState.targetId = targetId;
+            pointerDragState.dropZone = dz;
+            applyTreeDropHighlight(targetEl, dz);
+            return;
+        }
+    }
+    if (hit && treeContainer && treeContainer.contains(hit) && !targetEl) {
+        pointerDragState.targetId = null;
+        pointerDragState.dropZone = 'root';
+        clearTreeDragIndicators();
+        treeContainer.classList.add('drag-over-root');
+    } else {
+        pointerDragState.targetId = null;
+        pointerDragState.dropZone = null;
+        clearTreeDragIndicators();
     }
 }
 
@@ -5489,33 +5537,6 @@ function renderTree() {
         return;
     }
     treeContainer.innerHTML = '';
-
-    if (!treeContainer.dataset.dndInit) {
-        treeContainer.dataset.dndInit = '1';
-        treeContainer.addEventListener('dragover', (e) => {
-            if (!draggedTreeNodeId) return;
-            if (!e.target.closest('.tree-node')) {
-                e.preventDefault();
-                e.dataTransfer.dropEffect = 'move';
-                clearTreeDragIndicators();
-                treeContainer.classList.add('drag-over-root');
-            }
-        });
-        treeContainer.addEventListener('dragleave', (e) => {
-            if (!treeContainer.contains(e.relatedTarget)) {
-                treeContainer.classList.remove('drag-over-root');
-            }
-        });
-        treeContainer.addEventListener('drop', (e) => {
-            const srcId = draggedTreeNodeId || e.dataTransfer?.getData('text/plain');
-            if (!srcId) return;
-            if (!e.target.closest('.tree-node')) {
-                e.preventDefault();
-                finishTreeDragSession();
-                moveTreeNodeByDrop(srcId, null, 'root');
-            }
-        });
-    }
 
     const childrenMap = new Map();
     for (const node of state.nodes.values()) {
@@ -5649,53 +5670,59 @@ function renderTree() {
             item.appendChild(actions);
 
             item.dataset.id = node.id;
-            item.draggable = true;
-            item.addEventListener('dragstart', (e) => {
+            item.draggable = false;
+
+            // Unified Mouse Drag & Drop (starts after 6px drag, never interferes with normal click)
+            item.addEventListener('mousedown', (e) => {
+                if (e.button !== 0) return;
                 const evtTarget = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
-                if (evtTarget && evtTarget.closest('.tree-btn, .tree-arrow')) {
-                    e.preventDefault();
-                    return;
-                }
-                draggedTreeNodeId = node.id;
-                isTreeDragActive = true;
-                if (e.dataTransfer) {
-                    e.dataTransfer.effectAllowed = 'move';
-                    e.dataTransfer.setData('text/plain', node.id);
-                }
-                setTimeout(() => item.classList.add('dragging'), 0);
-            });
-            item.addEventListener('dragover', (e) => {
-                if (!draggedTreeNodeId || draggedTreeNodeId === node.id) return;
-                if (isDescendantNode(node.id, draggedTreeNodeId)) return;
-                e.preventDefault();
-                e.stopPropagation();
-                if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
-                const dropZone = computeTreeDropZone(item, e.clientY, node);
-                applyTreeDropHighlight(item, dropZone);
-            });
-            item.addEventListener('dragleave', (e) => {
-                if (!item.contains(e.relatedTarget)) {
-                    item.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-inside');
-                }
-            });
-            item.addEventListener('drop', (e) => {
-                const srcId = draggedTreeNodeId || e.dataTransfer?.getData('text/plain');
-                if (!srcId || srcId === node.id) return;
-                e.preventDefault();
-                e.stopPropagation();
-                const dropZone = computeTreeDropZone(item, e.clientY, node);
+                if (evtTarget && evtTarget.closest('.tree-btn, .tree-arrow, .tree-lock-badge, .tree-password-badge')) return;
                 finishTreeDragSession();
-                moveTreeNodeByDrop(srcId, node.id, dropZone);
-            });
-            item.addEventListener('dragend', () => {
-                finishTreeDragSession();
+                const startX = e.clientX;
+                const startY = e.clientY;
+                const stateObj = {
+                    sourceId: node.id,
+                    startX,
+                    startY,
+                    active: false,
+                    targetId: null,
+                    dropZone: null,
+                    ghostEl: null,
+                    timer: null,
+                    onMove: null,
+                    onUp: null
+                };
+                stateObj.onMove = (ev) => {
+                    if (pointerDragState !== stateObj) return;
+                    if (!stateObj.active) {
+                        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+                        stateObj.active = true;
+                        suppressNextTreeClick = true;
+                        stateObj.ghostEl = beginTreeDragVisual(item, node, ev.clientX, ev.clientY);
+                    }
+                    ev.preventDefault();
+                    updateTreeDragTargetAt(ev.clientX, ev.clientY);
+                };
+                stateObj.onUp = () => {
+                    if (pointerDragState !== stateObj) return;
+                    const { active, sourceId, targetId, dropZone } = stateObj;
+                    finishTreeDragSession();
+                    if (active) {
+                        setTimeout(() => { suppressNextTreeClick = false; }, 60);
+                        if (dropZone) moveTreeNodeByDrop(sourceId, targetId, dropZone);
+                    }
+                };
+                pointerDragState = stateObj;
+                document.addEventListener('mousemove', stateObj.onMove);
+                document.addEventListener('mouseup', stateObj.onUp);
             });
 
-            // Touch / Mobile long-press drag & drop support
+            // Unified Touch Long-Press Drag & Drop
             item.addEventListener('touchstart', (e) => {
                 if (e.touches.length !== 1) return;
                 const evtTarget = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
-                if (evtTarget && evtTarget.closest('.tree-btn, .tree-arrow')) return;
+                if (evtTarget && evtTarget.closest('.tree-btn, .tree-arrow, .tree-lock-badge, .tree-password-badge')) return;
+                finishTreeDragSession();
                 const t = e.touches[0];
                 const startX = t.clientX;
                 const startY = t.clientY;
@@ -5710,75 +5737,47 @@ function renderTree() {
                     timer: null
                 };
                 stateObj.timer = setTimeout(() => {
-                    if (touchDragState !== stateObj) return;
+                    if (pointerDragState !== stateObj) return;
                     stateObj.active = true;
-                    draggedTreeNodeId = node.id;
-                    isTreeDragActive = true;
-                    item.classList.add('dragging');
-                    const ghost = document.createElement('div');
-                    ghost.className = 'tree-drag-ghost';
-                    ghost.textContent = node.title || 'Moving note...';
-                    ghost.style.left = `${startX + 12}px`;
-                    ghost.style.top = `${startY - 16}px`;
-                    document.body.appendChild(ghost);
-                    stateObj.ghostEl = ghost;
+                    suppressNextTreeClick = true;
+                    stateObj.ghostEl = beginTreeDragVisual(item, node, startX, startY);
                     if (navigator.vibrate) try { navigator.vibrate(25); } catch (err) {}
-                }, 280);
-                touchDragState = stateObj;
+                }, 260);
+                pointerDragState = stateObj;
             }, { passive: true });
             item.addEventListener('touchmove', (e) => {
-                if (!touchDragState || touchDragState.sourceId !== node.id || e.touches.length !== 1) return;
+                if (!pointerDragState || pointerDragState.sourceId !== node.id || e.touches.length !== 1) return;
                 const t = e.touches[0];
-                if (!touchDragState.active) {
-                    if (Math.hypot(t.clientX - touchDragState.startX, t.clientY - touchDragState.startY) > 8) {
-                        clearTimeout(touchDragState.timer);
-                        touchDragState = null;
+                if (!pointerDragState.active) {
+                    if (Math.hypot(t.clientX - pointerDragState.startX, t.clientY - pointerDragState.startY) > 8) {
+                        finishTreeDragSession();
                     }
                     return;
                 }
                 e.preventDefault();
-                if (touchDragState.ghostEl) {
-                    touchDragState.ghostEl.style.left = `${t.clientX + 12}px`;
-                    touchDragState.ghostEl.style.top = `${t.clientY - 16}px`;
-                }
-                const hit = document.elementFromPoint(t.clientX, t.clientY);
-                const targetEl = hit ? hit.closest('.tree-node') : null;
-                if (targetEl && targetEl.dataset.id && targetEl.dataset.id !== node.id) {
-                    const targetId = targetEl.dataset.id;
-                    if (!isDescendantNode(targetId, node.id)) {
-                        const targetNode = state.nodes.get(targetId);
-                        const dz = computeTreeDropZone(targetEl, t.clientY, targetNode);
-                        touchDragState.targetId = targetId;
-                        touchDragState.dropZone = dz;
-                        applyTreeDropHighlight(targetEl, dz);
-                        return;
-                    }
-                }
-                if (hit && treeContainer.contains(hit) && !targetEl) {
-                    touchDragState.targetId = null;
-                    touchDragState.dropZone = 'root';
-                    clearTreeDragIndicators();
-                    treeContainer.classList.add('drag-over-root');
-                } else {
-                    touchDragState.targetId = null;
-                    touchDragState.dropZone = null;
-                    clearTreeDragIndicators();
-                }
+                updateTreeDragTargetAt(t.clientX, t.clientY);
             }, { passive: false });
             item.addEventListener('touchend', () => {
-                if (!touchDragState || touchDragState.sourceId !== node.id) return;
-                const { active, sourceId, targetId, dropZone } = touchDragState;
+                if (!pointerDragState || pointerDragState.sourceId !== node.id) return;
+                const { active, sourceId, targetId, dropZone } = pointerDragState;
                 finishTreeDragSession();
-                if (active && dropZone) {
-                    moveTreeNodeByDrop(sourceId, targetId, dropZone);
+                if (active) {
+                    setTimeout(() => { suppressNextTreeClick = false; }, 60);
+                    if (dropZone) moveTreeNodeByDrop(sourceId, targetId, dropZone);
                 }
             });
             item.addEventListener('touchcancel', () => {
-                if (touchDragState && touchDragState.sourceId === node.id) {
+                if (pointerDragState && pointerDragState.sourceId === node.id) {
                     finishTreeDragSession();
                 }
             });
-            item.onclick = () => selectNode(node.id);
+            item.onclick = () => {
+                if (suppressNextTreeClick) {
+                    suppressNextTreeClick = false;
+                    return;
+                }
+                selectNode(node.id);
+            };
             item.oncontextmenu = (e) => {
                 e.preventDefault();
                 e.stopPropagation();
@@ -12046,7 +12045,7 @@ function encodeGitHubBase64Utf8(str) {
 function scheduleGitHubAutoSync() {
     if (isRestoringFromGitHub || isGitHubSyncInProgress || state.githubTokenExpired || !navigator.onLine) return;
     const gh = getStoredGitHubConfig();
-    if (!gh.username || !gh.repo || !gh.token) return;
+    if (!gh || !gh.username || !gh.repo || !gh.token) return;
     if (githubAutoSyncTimer) clearTimeout(githubAutoSyncTimer);
     githubAutoSyncTimer = setTimeout(() => {
         connectAndSyncGitHub({ silent: true }).catch(() => {});
@@ -12054,7 +12053,7 @@ function scheduleGitHubAutoSync() {
 }
 
 function getGitHubCredentialsFromInputs() {
-    const stored = getStoredGitHubConfig();
+    const stored = getStoredGitHubConfig() || {};
     const settingsRepoRaw = document.getElementById('gh-repo-settings')?.value.trim() || '';
     const settingsToken = document.getElementById('gh-token-settings')?.value.trim() || '';
     const branch = document.getElementById('gh-branch-settings')?.value.trim() || state.githubBranch || stored.branch || 'main';
