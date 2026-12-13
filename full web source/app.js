@@ -1865,10 +1865,10 @@ function confirmClearAllLocalData() {
     trashItemsCache = [];
     localStorage.removeItem('cybernote_trash_items');
     localStorage.removeItem('cybernote_gh_last_sha');
-    localStorage.removeItem('cybernote_gh_last_manifest_sha');
-    localStorage.removeItem('cybernote_gh_manifest_sig');
+    localStorage.removeItem('cybernote_gh_manifest_sha');
     localStorage.removeItem('cybernote_gh_note_hashes');
     localStorage.removeItem('cybernote_gh_deleted_map');
+    localStorage.removeItem('cybernote_gh_deleted_hash');
     clearAllLocalNotesData({ clearTrash: true });
     updateTrashCountBadge(0);
     if (typeof closeSettingsModal === 'function') closeSettingsModal();
@@ -12077,70 +12077,129 @@ function getGitHubCredentialsFromInputs() {
     return { username, repo, token, branch };
 }
 
-function computeGitHubNodeHash(n) {
+function getGitHubNodeFingerprint(n) {
     if (!n) return '';
-    return [
-        n.updated_at || 0,
-        (n.content || '').length,
-        n.title || '',
-        n.parent_id || '',
-        Number(n.position) || 0,
-        n.icon || '',
-        n.tags || '',
-        n.color || '',
-        n.is_pinned ? 1 : 0,
-        n.is_readonly ? 1 : 0,
-        n.is_folder ? 1 : 0,
-        n.password_hash || ''
-    ].join('|');
+    return `${n.updated_at || 0}|${n.parent_id || ''}|${Number(n.position) || 0}|${n.is_pinned ? 1 : 0}|${n.is_readonly ? 1 : 0}|${n.icon || ''}|${n.color || ''}|${n.tags || ''}|${(n.title || '').length}|${(n.content || '').length}|${state.e2eeEnabled ? 1 : 0}`;
 }
 
-async function fetchGitHubContentFile(username, repo, filePath, branch, ghHeaders) {
+async function fetchGitHubFileUtf8(username, repo, filePath, branch, ghHeaders) {
+    const encodedPath = filePath.split('/').map(seg => encodeURIComponent(seg)).join('/');
     const res = await fetch(
-        `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/${filePath}?ref=${encodeURIComponent(branch)}`,
+        `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/${encodedPath}?ref=${encodeURIComponent(branch)}`,
         { headers: ghHeaders }
     );
     if (res.status === 401) {
         const errBody = await res.json().catch(() => ({}));
-        return { ok: false, status: 401, message: errBody.message || 'GitHub token expired or unauthorized' };
+        const err = new Error(errBody.message || 'GitHub authentication failed (401)');
+        err.status = 401;
+        throw err;
+    }
+    if (res.status === 404) {
+        return { exists: false, sha: null, text: null };
     }
     if (!res.ok) {
         const errBody = await res.json().catch(() => ({}));
-        return { ok: false, status: res.status, message: errBody.message || `GitHub returned status ${res.status}` };
+        const err = new Error(errBody.message || `GitHub returned status ${res.status}`);
+        err.status = res.status;
+        throw err;
     }
-    const data = await res.json();
-    let cleanB64 = (data.content || '').replace(/\s+/g, '');
-    if (!cleanB64 && data.sha) {
+    const fileData = await res.json();
+    let cleanB64 = (fileData.content || '').replace(/\s+/g, '');
+    if (!cleanB64 && fileData.sha) {
         const blobRes = await fetch(
-            `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(data.sha)}`,
+            `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(fileData.sha)}`,
             { headers: ghHeaders }
         );
-        if (blobRes.ok) {
-            const blobData = await blobRes.json();
-            cleanB64 = (blobData.content || '').replace(/\s+/g, '');
+        if (!blobRes.ok) {
+            const err = new Error(`Failed to fetch GitHub blob (${blobRes.status})`);
+            err.status = blobRes.status;
+            throw err;
         }
+        const blobData = await blobRes.json();
+        cleanB64 = (blobData.content || '').replace(/\s+/g, '');
     }
-    const text = cleanB64 ? decodeGitHubBase64Utf8(cleanB64) : '';
-    return { ok: true, status: 200, sha: data.sha || null, text };
+    return {
+        exists: true,
+        sha: fileData.sha || null,
+        text: cleanB64 ? decodeGitHubBase64Utf8(cleanB64) : ''
+    };
 }
 
-async function parseAndDecryptGitHubJson(rawText, promptMsg, cachedPassRef = null) {
-    let parsed = JSON.parse(rawText);
-    if (parsed && parsed.e2ee) {
-        let pass = (cachedPassRef && cachedPassRef.value) || state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass');
-        if (!pass) {
-            pass = prompt(promptMsg || 'Enter E2EE password to decrypt GitHub notes:');
-            if (!pass) return { cancelled: true, data: null };
-        }
-        if (cachedPassRef) cachedPassRef.value = pass;
+async function restoreFromGitHubManifestData({ username, repo, branch, ghHeaders, manifestText, manifestSha, hashesOut = null }) {
+    let manifestObj = JSON.parse(manifestText);
+    let sessionPass = state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass') || null;
+
+    if (manifestObj && manifestObj.e2ee) {
+        if (!sessionPass) sessionPass = prompt('Enter E2EE password to decrypt your GitHub backup:');
+        if (!sessionPass) return { cancelled: true, count: 0, deletedCount: 0, remoteNodeCount: 0 };
         try {
-            const dec = await decryptData(parsed, pass);
-            parsed = JSON.parse(dec);
-        } catch (err) {
-            throw new Error('Failed to decrypt GitHub backup: incorrect password.');
+            manifestObj = JSON.parse(await decryptData(manifestObj, sessionPass));
+        } catch (decErr) {
+            throw new Error('Failed to decrypt GitHub manifest: incorrect password.');
         }
     }
-    return { cancelled: false, data: parsed };
+
+    const manifestDelMap = (manifestObj && manifestObj.deletedMap) || {};
+    const nodeTimestamps = (manifestObj && manifestObj.nodeTimestamps) || null;
+    const allRemoteIds = Array.isArray(manifestObj?.nodeIds)
+        ? manifestObj.nodeIds.filter(nid => nid && !manifestDelMap[nid])
+        : [];
+
+    // Incremental download: only fetch notes that are missing locally or newer on GitHub
+    const idsToFetch = allRemoteIds.filter(nid => {
+        const local = state.nodes.get(nid);
+        if (!local) return true;
+        if (!nodeTimestamps || nodeTimestamps[nid] === undefined) return true;
+        const localTs = local.updated_at || local.created_at || 0;
+        return Number(nodeTimestamps[nid]) > localTs;
+    });
+
+    const fetchedNodes = [];
+    const CONCURRENCY = 4;
+    for (let i = 0; i < idsToFetch.length; i += CONCURRENCY) {
+        const batch = idsToFetch.slice(i, i + CONCURRENCY);
+        const batchResults = await Promise.all(batch.map(async (nid) => {
+            const noteFile = await fetchGitHubFileUtf8(username, repo, `data/nodes/${nid}.json`, branch, ghHeaders);
+            if (!noteFile.exists || !noteFile.text) return null;
+            let parsedNode = JSON.parse(noteFile.text);
+            if (parsedNode && parsedNode.e2ee) {
+                if (!sessionPass) sessionPass = prompt('Enter E2EE password to decrypt GitHub notes:');
+                if (!sessionPass) return { cancelled: true };
+                parsedNode = JSON.parse(await decryptData(parsedNode, sessionPass));
+            }
+            return parsedNode && parsedNode.id ? parsedNode : null;
+        }));
+        for (const item of batchResults) {
+            if (item && item.cancelled) return { cancelled: true, count: 0, deletedCount: 0, remoteNodeCount: allRemoteIds.length };
+            if (item) fetchedNodes.push(item);
+        }
+    }
+
+    const result = await restoreNodesFromBackupPayload(JSON.stringify({
+        version: 2,
+        updated_at: manifestObj.updated_at || Date.now(),
+        nodes: fetchedNodes,
+        deletedMap: manifestDelMap
+    }));
+
+    if (manifestSha) localStorage.setItem('cybernote_gh_manifest_sha', manifestSha);
+    if (hashesOut) {
+        for (const n of fetchedNodes) {
+            if (state.nodes.has(n.id)) {
+                hashesOut[n.id] = getGitHubNodeFingerprint(state.nodes.get(n.id));
+            }
+        }
+        for (const delId of Object.keys(manifestDelMap)) {
+            delete hashesOut[delId];
+        }
+    }
+
+    return {
+        cancelled: false,
+        count: result.count || 0,
+        deletedCount: result.deletedCount || 0,
+        remoteNodeCount: allRemoteIds.length
+    };
 }
 
 async function connectAndSyncGitHub(options = {}) {
@@ -12173,8 +12232,8 @@ async function connectAndSyncGitHub(options = {}) {
         });
     }
     if (!silent) {
-        setBothStatus('Checking GitHub delta changes...');
-        showToast('Checking changes for GitHub sync...', 'info');
+        setBothStatus('Connecting to GitHub API...');
+        showToast('Checking GitHub sync...', 'info');
     }
 
     const ghHeaders = {
@@ -12194,57 +12253,69 @@ async function connectAndSyncGitHub(options = {}) {
         }
 
         const isLocalEmpty = state.nodes.size === 0 || (state.nodes.size === 1 && state.nodes.has('welcome-root'));
+        const prevHashes = safeJsonParse(localStorage.getItem('cybernote_gh_note_hashes') || '{}', {});
+        const nextHashes = { ...prevHashes };
 
-        // Check new delta index data/manifest.json first; fall back to legacy data/notes.json if 404
-        const remoteManifestFile = await fetchGitHubContentFile(username, repo, 'data/manifest.json', settingsBranch, ghHeaders);
-        if (remoteManifestFile.status === 401) {
-            handleGitHubAuthOrApiError(401, remoteManifestFile.message, statusDiv, silent);
-            return;
-        }
-
-        let legacyNotesFile = null;
-        if (!remoteManifestFile.ok) {
-            legacyNotesFile = await fetchGitHubContentFile(username, repo, 'data/notes.json', settingsBranch, ghHeaders);
-            if (legacyNotesFile.status === 401) {
-                handleGitHubAuthOrApiError(401, legacyNotesFile.message, statusDiv, silent);
+        // 1. Check lightweight data/manifest.json first (per-note incremental index)
+        let remoteManifest = { exists: false, sha: null, text: null };
+        try {
+            remoteManifest = await fetchGitHubFileUtf8(username, repo, 'data/manifest.json', settingsBranch, ghHeaders);
+        } catch (mErr) {
+            if (mErr.status === 401) {
+                handleGitHubAuthOrApiError(401, mErr.message, statusDiv, silent);
                 return;
             }
         }
 
-        // Auto-restore instead of overwriting when local session is empty/fresh (just like Google Drive!)
-        if (isLocalEmpty && (remoteManifestFile.ok || (legacyNotesFile && legacyNotesFile.ok))) {
+        let remoteLegacy = { exists: false, sha: null, text: null };
+        if (!remoteManifest.exists) {
+            try {
+                remoteLegacy = await fetchGitHubFileUtf8(username, repo, 'data/notes.json', settingsBranch, ghHeaders);
+            } catch (lErr) {
+                if (lErr.status === 401) {
+                    handleGitHubAuthOrApiError(401, lErr.message, statusDiv, silent);
+                    return;
+                }
+            }
+        }
+
+        // Auto-restore instead of overwriting when local session is empty/fresh
+        if ((remoteManifest.exists || remoteLegacy.exists) && isLocalEmpty) {
             isGitHubSyncInProgress = false;
             await downloadFromGitHub({ silent });
             return;
         }
 
-        // Pre-sync merge if remote manifest changed on another device
-        let remoteManifestObj = null;
-        if (remoteManifestFile.ok && remoteManifestFile.text) {
+        // Merge any newer remote edits/deletions before pushing local changes
+        const lastManifestSha = localStorage.getItem('cybernote_gh_manifest_sha');
+        if (remoteManifest.exists && remoteManifest.sha && lastManifestSha !== remoteManifest.sha && remoteManifest.text) {
             try {
-                const parsedM = await parseAndDecryptGitHubJson(remoteManifestFile.text, 'Enter E2EE password to merge remote GitHub index:');
-                if (!parsedM.cancelled && parsedM.data) {
-                    remoteManifestObj = parsedM.data;
-                }
-            } catch (e) {
-                console.warn('GitHub manifest parse warning:', e);
+                isRestoringFromGitHub = true;
+                await restoreFromGitHubManifestData({
+                    username,
+                    repo,
+                    branch: settingsBranch,
+                    ghHeaders,
+                    manifestText: remoteManifest.text,
+                    manifestSha: remoteManifest.sha,
+                    hashesOut: nextHashes
+                });
+            } catch (mergeErr) {
+                console.warn('GitHub incremental pre-sync merge warning:', mergeErr);
+            } finally {
+                isRestoringFromGitHub = false;
             }
-            const lastManifestSha = localStorage.getItem('cybernote_gh_last_manifest_sha');
-            if (remoteManifestFile.sha && lastManifestSha && lastManifestSha !== remoteManifestFile.sha) {
-                await downloadFromGitHub({ silent: true, preserveSyncLock: true });
-            } else if (remoteManifestFile.sha && !lastManifestSha && remoteManifestObj) {
-                await downloadFromGitHub({ silent: true, preserveSyncLock: true });
-            }
-        } else if (legacyNotesFile && legacyNotesFile.ok && legacyNotesFile.text) {
-            const lastKnownSha = localStorage.getItem('cybernote_gh_last_sha');
-            if (legacyNotesFile.sha && lastKnownSha !== legacyNotesFile.sha) {
+        } else if (!remoteManifest.exists && remoteLegacy.exists && remoteLegacy.text) {
+            const lastLegacySha = localStorage.getItem('cybernote_gh_last_sha');
+            if (remoteLegacy.sha && lastLegacySha !== remoteLegacy.sha) {
                 try {
                     isRestoringFromGitHub = true;
-                    await restoreNodesFromBackupPayload(legacyNotesFile.text, 'Enter E2EE password to merge remote GitHub notes:');
-                    isRestoringFromGitHub = false;
+                    await restoreNodesFromBackupPayload(remoteLegacy.text, 'Enter E2EE password to merge remote GitHub notes:');
+                    localStorage.setItem('cybernote_gh_last_sha', remoteLegacy.sha);
                 } catch (mergeErr) {
+                    console.warn('GitHub legacy pre-sync merge warning:', mergeErr);
+                } finally {
                     isRestoringFromGitHub = false;
-                    console.warn('GitHub pre-sync merge warning:', mergeErr);
                 }
             }
         }
@@ -12259,44 +12330,18 @@ async function connectAndSyncGitHub(options = {}) {
         }
         saveGitHubDeletedMap(ghDeletedMap);
 
-        const prevHashes = remoteManifestFile.ok
-            ? safeJsonParse(localStorage.getItem('cybernote_gh_note_hashes') || '{}', {})
-            : {};
-        const nextHashes = {};
-        const changedNodes = [];
-        for (const n of allNodes) {
-            const h = computeGitHubNodeHash(n);
-            nextHashes[n.id] = h;
-            if (prevHashes[n.id] !== h) {
-                changedNodes.push(n);
-            }
-        }
+        // Identify ONLY notes that changed or haven't been synced incrementally yet
+        const changedNodes = allNodes.filter(n => nextHashes[n.id] !== getGitHubNodeFingerprint(n));
+        const deletedIdsToRemoveFromRepo = Object.keys(ghDeletedMap).filter(delId => !state.nodes.has(delId) && Boolean(nextHashes[delId]));
+        const deletedHash = JSON.stringify(Object.entries(ghDeletedMap).sort((a, b) => a[0].localeCompare(b[0])));
+        const prevDeletedHash = localStorage.getItem('cybernote_gh_deleted_hash') || '';
+        const deletionsChanged = deletedHash !== prevDeletedHash;
+        const needsInitialManifest = !remoteManifest.exists;
 
-        const activeIdSet = new Set(allNodes.map(n => n.id));
-        const remoteIds = Array.isArray(remoteManifestObj?.nodeIds) ? remoteManifestObj.nodeIds : [];
-        const removedIds = Array.from(new Set([
-            ...Object.keys(prevHashes).filter(id => !activeIdSet.has(id)),
-            ...remoteIds.filter(id => !activeIdSet.has(id))
-        ]));
-
-        const manifestPayload = {
-            version: 2,
-            updated_at: Date.now(),
-            nodeIds: allNodes.map(n => n.id),
-            noteHashes: nextHashes,
-            deletedMap: ghDeletedMap
-        };
-        const manifestSig = JSON.stringify({
-            nodeIds: manifestPayload.nodeIds,
-            noteHashes: nextHashes,
-            deletedMap: ghDeletedMap
-        });
-        const prevManifestSig = localStorage.getItem('cybernote_gh_manifest_sig');
-
-        // Nothing changed -> skip unnecessary GitHub uploads completely (like Google Drive!)
-        if (remoteManifestFile.ok && changedNodes.length === 0 && removedIds.length === 0 && prevManifestSig === manifestSig) {
+        if (changedNodes.length === 0 && !deletionsChanged && !needsInitialManifest && deletedIdsToRemoveFromRepo.length === 0) {
+            safeLocalStorageSet('cybernote_gh_note_hashes', JSON.stringify(nextHashes));
             if (!silent) {
-                setBothStatus(`<div style="color:var(--success); font-weight:600;">✓ Already up to date with GitHub (${escapeHtml(username)}/${escapeHtml(repo)})!</div>`);
+                setBothStatus(`<div style="color:var(--success); font-weight:600;">✓ Already up to date with GitHub (${escapeHtml(username)}/${escapeHtml(repo)})</div>`);
                 showToast('Already up to date with GitHub!', 'success');
             }
             setSyncStatus('live', `Synced to GitHub (${username}/${repo})`);
@@ -12305,11 +12350,12 @@ async function connectAndSyncGitHub(options = {}) {
 
         const e2eePass = state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass');
 
-        // 1. Delta-upload ONLY changed/new notes (data/nodes/<id>.json)
+        // 2. Upload ONLY changed notes individually to data/nodes/<id>.json
         if (changedNodes.length > 0) {
+            if (!silent) setBothStatus(`Syncing ${changedNodes.length} updated note(s) to GitHub...`);
             const totalChangedBytes = changedNodes.reduce((acc, n) => acc + getUtf8ByteSize(JSON.stringify(n)), 0);
-            const showBar = changedNodes.length > 1 || totalChangedBytes > 40 * 1024;
-            const reasonLabel = `GitHub Delta Sync (${changedNodes.length} updated)`;
+            const showUploadBar = changedNodes.length > 1 || totalChangedBytes > 40 * 1024;
+            const reasonLabel = `GitHub Incremental Sync (${changedNodes.length} note${changedNodes.length > 1 ? 's' : ''})`;
             const chunkStart = Date.now();
             let uploadedNodeBytes = 0;
 
@@ -12342,13 +12388,13 @@ async function connectAndSyncGitHub(options = {}) {
                     `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/${nodePath}`,
                     { ...ghHeaders, 'Content-Type': 'application/json' },
                     {
-                        message: `Update note ${n.title || n.id}`,
+                        message: `Sync note ${n.title || n.id}`,
                         content: nodeB64,
                         branch: settingsBranch,
                         sha: nodeSha
                     },
                     (prog) => {
-                        if (showBar && changedNodes.length === 1) {
+                        if (showUploadBar && changedNodes.length === 1) {
                             updateFooterUploadProgress({
                                 active: true,
                                 reason: reasonLabel,
@@ -12368,12 +12414,13 @@ async function connectAndSyncGitHub(options = {}) {
                 }
                 if (!putNodeRes.ok) {
                     updateFooterUploadProgress({ active: false });
-                    handleGitHubAuthOrApiError(putNodeRes.status, putNodeRes.json?.message || `Failed uploading ${n.title || n.id}`, statusDiv, silent);
+                    handleGitHubAuthOrApiError(putNodeRes.status, putNodeRes.json?.message || `Failed to sync note ${n.id}`, statusDiv, silent);
                     return;
                 }
+                nextHashes[n.id] = getGitHubNodeFingerprint(n);
 
                 uploadedNodeBytes += getUtf8ByteSize(nodeStr);
-                if (showBar) {
+                if (showUploadBar) {
                     const elapsedSec = Math.max(0.2, (Date.now() - chunkStart) / 1000);
                     const speedBps = uploadedNodeBytes / elapsedSec;
                     const remBytes = Math.max(0, totalChangedBytes - uploadedNodeBytes);
@@ -12389,14 +12436,16 @@ async function connectAndSyncGitHub(options = {}) {
                         etaSeconds
                     });
                 }
+
                 if (changedNodes.length > 1) {
-                    await new Promise(r => setTimeout(r, 150));
+                    await new Promise(r => setTimeout(r, 120));
                 }
             }
+            safeLocalStorageSet('cybernote_gh_note_hashes', JSON.stringify(nextHashes));
         }
 
-        // 2. Best-effort remove deleted note files from data/nodes/<id>.json on GitHub
-        for (const delId of removedIds) {
+        // 3. Best-effort remove deleted note files from data/nodes/<id>.json on GitHub
+        for (const delId of deletedIdsToRemoveFromRepo) {
             const delPath = `data/nodes/${encodeURIComponent(delId)}.json`;
             try {
                 const chk = await fetch(
@@ -12418,58 +12467,67 @@ async function connectAndSyncGitHub(options = {}) {
                         }
                     );
                 }
+                delete nextHashes[delId];
             } catch (e) {}
         }
 
-        // 3. Upload lightweight data/manifest.json index (tree order + hashes + deletedMap)
-        let manifestStr = JSON.stringify(manifestPayload, null, 2);
+        // 4. Update lightweight data/manifest.json index (tree/timestamps/deletions)
+        const nodeTimestamps = {};
+        for (const n of allNodes) {
+            nodeTimestamps[n.id] = n.updated_at || n.created_at || 0;
+        }
+        let manifestStr = JSON.stringify({
+            version: 2,
+            updated_at: Date.now(),
+            nodeIds: allNodes.map(n => n.id),
+            nodeTimestamps,
+            deletedMap: ghDeletedMap
+        }, null, 2);
         if (state.e2eeEnabled && e2eePass && window.crypto?.subtle) {
             manifestStr = await encryptData(manifestStr, e2eePass);
         }
-        const putManifestRes = await xhrPutJsonWithProgress(
+
+        const manifestRes = await xhrPutJsonWithProgress(
             `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/manifest.json`,
             { ...ghHeaders, 'Content-Type': 'application/json' },
             {
-                message: `Sync manifest (${changedNodes.length} updated, ${removedIds.length} deleted)`,
+                message: `Update manifest (${changedNodes.length} updated, ${deletedIdsToRemoveFromRepo.length} deleted) [${new Date().toISOString()}]`,
                 content: encodeGitHubBase64Utf8(manifestStr),
                 branch: settingsBranch,
-                sha: remoteManifestFile.sha || undefined
+                sha: remoteManifest.sha || undefined
             }
         );
 
-        if (!putManifestRes.ok) {
+        if (!manifestRes.ok) {
             updateFooterUploadProgress({ active: false });
-            handleGitHubAuthOrApiError(putManifestRes.status, putManifestRes.json?.message || 'Failed to update GitHub manifest', statusDiv, silent);
+            handleGitHubAuthOrApiError(manifestRes.status, manifestRes.json?.message || 'Failed to update GitHub manifest', statusDiv, silent);
             return;
         }
 
-        if (putManifestRes.json?.content?.sha) {
-            localStorage.setItem('cybernote_gh_last_manifest_sha', putManifestRes.json.content.sha);
+        if (manifestRes.json?.content?.sha) {
+            localStorage.setItem('cybernote_gh_manifest_sha', manifestRes.json.content.sha);
         }
         safeLocalStorageSet('cybernote_gh_note_hashes', JSON.stringify(nextHashes));
-        safeLocalStorageSet('cybernote_gh_manifest_sig', manifestSig);
+        localStorage.setItem('cybernote_gh_deleted_hash', deletedHash);
 
         updateFooterUploadProgress({
             active: true,
             reason: `GitHub Synced (${changedNodes.length} updated)`,
             percent: 100,
-            autoHideMs: 1600
+            autoHideMs: 1400
         });
 
         const safeUser = escapeHtml(username);
         const safeRepo = escapeHtml(repo);
-        const summaryText = changedNodes.length > 0 || removedIds.length > 0
-            ? `${changedNodes.length} updated, ${removedIds.length} deleted`
-            : 'Index synced';
         if (!silent) {
             setBothStatus(`
-                <div style="color:var(--success); font-weight:600;">Synced to GitHub (${summaryText})!</div>
+                <div style="color:var(--success); font-weight:600;">Synced ${changedNodes.length} updated note(s) to GitHub!</div>
                 <div style="font-size:0.8rem; margin-top:4px;">Repo: <b>${safeUser}/${safeRepo}</b></div>
                 <div style="font-size:0.8rem;">Live: <code>https://${safeUser}.github.io/${safeRepo}/</code></div>
             `);
-            showToast(`Synced to GitHub (${summaryText})`, 'success');
+            showToast(`✓ Synced ${changedNodes.length} updated note(s) to GitHub`, 'success');
         }
-        setSyncStatus('live', `GitHub Synced (${summaryText})`);
+        setSyncStatus('live', `Synced to GitHub (${username}/${repo})`);
     } catch (err) {
         updateFooterUploadProgress({ active: false });
         if (!silent) {
@@ -12505,8 +12563,8 @@ async function downloadFromGitHub(options = {}) {
     if (!silent) state.githubTokenExpired = false;
     saveLocalGitHubConfig({ username, repo, token, branch });
     if (!silent) {
-        setStatusHtml('Checking GitHub updates...');
-        showToast('Checking GitHub updates...', 'info');
+        setStatusHtml('Checking GitHub backup...');
+        showToast('Downloading updates from GitHub...', 'info');
     }
     if (dlBtn) {
         dlBtn.disabled = true;
@@ -12522,106 +12580,61 @@ async function downloadFromGitHub(options = {}) {
         isRestoringFromGitHub = true;
         let restoredTotal = 0;
         let deletedTotal = 0;
-        const cachedPassRef = { value: state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass') || '' };
+        let remoteNodeTotal = 0;
+        const nextHashes = safeJsonParse(localStorage.getItem('cybernote_gh_note_hashes') || '{}', {});
 
-        // 1. Prefer per-note delta manifest (data/manifest.json)
-        const mFile = await fetchGitHubContentFile(username, repo, 'data/manifest.json', branch, ghHeaders);
-        if (mFile.status === 401) {
-            handleGitHubAuthOrApiError(401, mFile.message, modalStatus, silent);
-            return;
-        }
-
-        if (mFile.ok && mFile.text) {
-            const decM = await parseAndDecryptGitHubJson(mFile.text, 'Enter E2EE password to decrypt your GitHub backup:', cachedPassRef);
-            if (decM.cancelled) {
+        // 1. Check incremental data/manifest.json first
+        const manifestFile = await fetchGitHubFileUtf8(username, repo, 'data/manifest.json', branch, ghHeaders);
+        if (manifestFile.exists && manifestFile.text) {
+            const res = await restoreFromGitHubManifestData({
+                username,
+                repo,
+                branch,
+                ghHeaders,
+                manifestText: manifestFile.text,
+                manifestSha: manifestFile.sha,
+                hashesOut: nextHashes
+            });
+            if (res.cancelled) {
                 setStatusHtml('<span style="color:var(--warning);">Decryption cancelled.</span>');
                 return;
             }
-            const manifestObj = decM.data || {};
-            const manifestDelMap = (manifestObj && manifestObj.deletedMap) || {};
-            const remoteHashes = (manifestObj && manifestObj.noteHashes) || {};
-            const nodeIds = Array.isArray(manifestObj?.nodeIds)
-                ? manifestObj.nodeIds.filter(nid => !manifestDelMap[nid] || !state.nodes.has(nid))
-                : [];
-
-            const isLocalEmpty = state.nodes.size === 0 || (state.nodes.size === 1 && state.nodes.has('welcome-root'));
-            const idsToFetch = [];
-            for (const nid of nodeIds) {
-                const delTs = manifestDelMap[nid] || 0;
-                const localNode = state.nodes.get(nid);
-                if (delTs && (!localNode || delTs >= (localNode.updated_at || localNode.created_at || 0))) {
-                    continue;
-                }
-                const localHash = localNode ? computeGitHubNodeHash(localNode) : '';
-                if (isLocalEmpty || !localNode || (remoteHashes[nid] && remoteHashes[nid] !== localHash) || !remoteHashes[nid]) {
-                    idsToFetch.push(nid);
-                }
-            }
-
-            const fetchedNodes = [];
-            for (const nid of idsToFetch) {
-                const nFile = await fetchGitHubContentFile(username, repo, `data/nodes/${encodeURIComponent(nid)}.json`, branch, ghHeaders);
-                if (nFile.status === 401) {
-                    handleGitHubAuthOrApiError(401, nFile.message, modalStatus, silent);
-                    return;
-                }
-                if (nFile.ok && nFile.text) {
-                    const decNode = await parseAndDecryptGitHubJson(nFile.text, 'Enter E2EE password to decrypt GitHub notes:', cachedPassRef);
-                    if (decNode.cancelled) {
-                        setStatusHtml('<span style="color:var(--warning);">Decryption cancelled.</span>');
-                        return;
-                    }
-                    if (decNode.data && decNode.data.id) fetchedNodes.push(decNode.data);
-                }
-            }
-
-            const result = await restoreNodesFromBackupPayload(JSON.stringify({
-                version: 2,
-                updated_at: manifestObj.updated_at || Date.now(),
-                nodes: fetchedNodes,
-                deletedMap: manifestDelMap
-            }));
-            restoredTotal = result.count;
-            deletedTotal = result.deletedCount || 0;
-
-            if (mFile.sha) localStorage.setItem('cybernote_gh_last_manifest_sha', mFile.sha);
-            const updatedLocalHashes = safeJsonParse(localStorage.getItem('cybernote_gh_note_hashes') || '{}', {});
-            for (const nid of nodeIds) {
-                const localNode = state.nodes.get(nid);
-                if (localNode && remoteHashes[nid] && computeGitHubNodeHash(localNode) === remoteHashes[nid]) {
-                    updatedLocalHashes[nid] = remoteHashes[nid];
-                } else if (fetchedNodes.some(fn => fn.id === nid) && remoteHashes[nid]) {
-                    updatedLocalHashes[nid] = remoteHashes[nid];
-                }
-            }
-            safeLocalStorageSet('cybernote_gh_note_hashes', JSON.stringify(updatedLocalHashes));
+            restoredTotal = res.count;
+            deletedTotal = res.deletedCount;
+            remoteNodeTotal = res.remoteNodeCount;
+            safeLocalStorageSet('cybernote_gh_note_hashes', JSON.stringify(nextHashes));
         } else {
-            // 2. Fallback for legacy single-file backup (data/notes.json)
-            const notesFile = await fetchGitHubContentFile(username, repo, 'data/notes.json', branch, ghHeaders);
-            if (notesFile.status === 401) {
-                handleGitHubAuthOrApiError(401, notesFile.message, modalStatus, silent);
+            // 2. Fallback to legacy single-file data/notes.json
+            const legacyFile = await fetchGitHubFileUtf8(username, repo, 'data/notes.json', branch, ghHeaders);
+            if (!legacyFile.exists) {
+                if (!silent) throw new Error('Backup file (data/manifest.json or data/notes.json) not found in this repository/branch.');
                 return;
             }
-            if (!notesFile.ok) {
-                if (!silent) throw new Error('Backup not found (data/manifest.json or data/notes.json) in this repository/branch.');
-                return;
-            }
-            if (!notesFile.text) throw new Error('Backup file is empty.');
+            if (!legacyFile.text) throw new Error('Backup file is empty.');
 
-            const result = await restoreNodesFromBackupPayload(notesFile.text, 'Enter E2EE password to decrypt your GitHub backup:');
+            const result = await restoreNodesFromBackupPayload(legacyFile.text, 'Enter E2EE password to decrypt your GitHub backup:');
             if (result.cancelled) {
                 setStatusHtml('<span style="color:var(--warning);">Decryption cancelled.</span>');
                 return;
             }
             restoredTotal = result.count;
             deletedTotal = result.deletedCount || 0;
-            if (notesFile.sha) localStorage.setItem('cybernote_gh_last_sha', notesFile.sha);
+            remoteNodeTotal = state.nodes.size;
+            if (legacyFile.sha) localStorage.setItem('cybernote_gh_last_sha', legacyFile.sha);
         }
 
         if (restoredTotal === 0 && deletedTotal === 0) {
+            if (remoteNodeTotal > 0) {
+                if (!silent) {
+                    setStatusHtml(`<span style="color:var(--success); font-weight:600;">✓ Already up to date with GitHub (${escapeHtml(username)}/${escapeHtml(repo)})!</span>`);
+                    showToast('Already up to date with GitHub!', 'success');
+                }
+                setSyncStatus('live', `Synced with GitHub (${username}/${repo})`);
+                return;
+            }
             if (!silent) {
-                setStatusHtml('<span style="color:var(--success); font-weight:600;">✓ Already up to date with GitHub!</span>');
-                showToast('Already up to date with GitHub!', 'success');
+                setStatusHtml('<span style="color:var(--warning);">No notes found in GitHub backup.</span>');
+                showToast('No notes found in GitHub backup.', 'warning');
             }
             return;
         }
@@ -12633,11 +12646,15 @@ async function downloadFromGitHub(options = {}) {
         } else {
             const delSuffix = deletedTotal > 0 ? ` &amp; removed ${deletedTotal} deleted` : '';
             const toastDelSuffix = deletedTotal > 0 ? ` & removed ${deletedTotal} deleted` : '';
-            setStatusHtml(`<span style="color:var(--success); font-weight:600;">✓ Downloaded &amp; restored ${restoredTotal} updated notes${delSuffix} from GitHub (${escapeHtml(username)}/${escapeHtml(repo)})!</span>`);
+            setStatusHtml(`<span style="color:var(--success); font-weight:600;">✓ Downloaded &amp; restored ${restoredTotal} notes${delSuffix} from GitHub (${escapeHtml(username)}/${escapeHtml(repo)})!</span>`);
             setSyncStatus('live', `Downloaded from GitHub (${username}/${repo})`);
             if (!silent) showToast(`✓ Restored ${restoredTotal} notes${toastDelSuffix} from GitHub!`, 'success');
         }
     } catch (err) {
+        if (err && err.status === 401) {
+            handleGitHubAuthOrApiError(401, err.message, modalStatus, silent);
+            return;
+        }
         if (!silent) {
             setStatusHtml(`<span style="color:var(--danger);">Error: ${escapeHtml(err.message)}</span>`);
             showToast(`GitHub Download Error: ${err.message}`, true);
