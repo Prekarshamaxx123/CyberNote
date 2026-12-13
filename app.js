@@ -190,7 +190,6 @@ const footerStats = document.getElementById('footer-stats');
 const footerPath = document.getElementById('footer-path');
 
 // Google UI Elements
-const btnGoogleLogin = document.getElementById('btn-google-login');
 const userProfileBadge = document.getElementById('user-profile-badge');
 const userAvatar = document.getElementById('user-avatar');
 const userName = document.getElementById('user-name');
@@ -265,6 +264,9 @@ document.addEventListener('DOMContentLoaded', () => {
 async function initApp() {
     setupTagInteractions();
     checkFirstVisitWelcome();
+    await initTrashStore();
+    purgeExpiredTrashItems();
+    updateTrashCountBadge();
 
     if (!navigator.onLine) {
         state.isServerMode = false;
@@ -294,6 +296,8 @@ async function initApp() {
                             await restoreThemePreferencesFromDrive().catch(console.warn);
                             await uploadPendingNotesToDrive().catch(console.warn);
                             await downloadAllNotesFromDrive(true).catch(console.warn);
+                        } else {
+                            handleExpiredGoogleSession({ silent: true });
                         }
                     }).catch(console.warn);
                 }
@@ -321,9 +325,19 @@ async function initApp() {
                 await restoreThemePreferencesFromDrive().catch(console.warn);
                 await uploadPendingNotesToDrive().catch(console.warn);
                 await downloadAllNotesFromDrive(true).catch(console.warn);
+            } else {
+                handleExpiredGoogleSession({ silent: true });
             }
         }).catch(console.warn);
     }
+
+    // Background GitHub auto-sync / auto-restore on startup if configured
+    setTimeout(() => {
+        const gh = getStoredGitHubConfig();
+        if (navigator.onLine && gh.username && gh.repo && gh.token && !state.githubTokenExpired) {
+            connectAndSyncGitHub({ silent: true }).catch(() => {});
+        }
+    }, 2500);
 }
 
 // --- Theme Management (8 Curated Themes + User Custom Theme Builder & Cloud Sync) ---
@@ -486,19 +500,79 @@ function debounceSyncThemePreferencesToDrive() {
     }, 1200);
 }
 
+function getStoredGitHubConfig() {
+    let conf = {};
+    try {
+        conf = JSON.parse(localStorage.getItem('cybernote_gh_config') || localStorage.getItem('treekeep_gh_config') || '{}') || {};
+    } catch (_) {
+        conf = {};
+    }
+    const token = conf.token || state.githubToken || localStorage.getItem('cybernote_gh_token') || '';
+    let username = conf.username || '';
+    let repo = conf.repo || '';
+    const fullRepo = localStorage.getItem('cybernote_gh_repo') || state.githubRepo || '';
+    if ((!username || !repo) && fullRepo.includes('/')) {
+        const parts = fullRepo.split('/').map(s => s.trim()).filter(Boolean);
+        username = username || parts[0] || '';
+        repo = repo || parts[1] || '';
+    } else if (!repo && fullRepo) {
+        repo = fullRepo;
+    }
+    const branch = conf.branch || state.githubBranch || localStorage.getItem('cybernote_gh_branch') || 'main';
+    if (!username && !repo && !token) return null;
+    return { username, repo, token, branch };
+}
+
+function saveLocalGitHubConfig({ username = '', repo = '', token = '', branch = 'main' } = {}) {
+    const cleanBranch = branch || 'main';
+    const fullRepo = (username && repo) ? `${username}/${repo}` : (repo || '');
+    if (token) state.githubToken = token;
+    if (fullRepo) state.githubRepo = fullRepo;
+    state.githubBranch = cleanBranch;
+
+    safeLocalStorageSet('cybernote_gh_config', JSON.stringify({ username, repo, token, branch: cleanBranch }));
+    if (token) safeLocalStorageSet('cybernote_gh_token', token);
+    if (fullRepo) safeLocalStorageSet('cybernote_gh_repo', fullRepo);
+    safeLocalStorageSet('cybernote_gh_branch', cleanBranch);
+}
+
+function syncGitHubSettingsInputs() {
+    const conf = getStoredGitHubConfig();
+    if (!conf) return;
+
+    const settingsToken = document.getElementById('gh-token-settings');
+    const settingsRepo = document.getElementById('gh-repo-settings');
+    const settingsBranch = document.getElementById('gh-branch-settings');
+    if (settingsToken && conf.token) settingsToken.value = conf.token;
+    if (settingsRepo) {
+        const fullRepo = (conf.username && conf.repo) ? `${conf.username}/${conf.repo}` : (conf.repo || '');
+        if (fullRepo) settingsRepo.value = fullRepo;
+    }
+    if (settingsBranch && conf.branch) settingsBranch.value = conf.branch;
+
+    const modalUser = document.getElementById('gh-username');
+    const modalRepo = document.getElementById('gh-repo');
+    const modalToken = document.getElementById('gh-token');
+    if (modalUser && conf.username) modalUser.value = conf.username;
+    if (modalRepo && conf.repo) modalRepo.value = conf.repo;
+    if (modalToken && conf.token) modalToken.value = conf.token;
+}
+
 async function syncThemePreferencesToDrive(silent = true) {
     if (!await ensureGoogleTokenValid()) return null;
     try {
         const folderId = await ensureDriveCyberNoteFolder();
         const activeTheme = state.theme || localStorage.getItem('cybernote_theme') || 'dark';
         const customTheme = getStoredCustomTheme();
+        const githubConfig = getStoredGitHubConfig();
 
         const preferencesPayload = JSON.stringify({
             version: 1,
             type: 'cybernote_preferences',
             updated_at: Date.now(),
             active_theme: activeTheme,
-            custom_theme: customTheme
+            custom_theme: customTheme,
+            github_config: githubConfig
         }, null, 2);
 
         const fileName = 'cn_preferences.json';
@@ -595,6 +669,10 @@ async function restoreThemePreferencesFromDrive(targetFolderId = null) {
             }
             if (prefs.active_theme && VALID_THEMES.includes(prefs.active_theme)) {
                 applyTheme(prefs.active_theme, prefs.custom_theme || null, false);
+            }
+            if (prefs.github_config && typeof prefs.github_config === 'object' && (prefs.github_config.token || prefs.github_config.repo)) {
+                saveLocalGitHubConfig(prefs.github_config);
+                syncGitHubSettingsInputs();
             }
             return prefs;
         }
@@ -813,10 +891,6 @@ function getEffectiveGoogleClientId() {
     } else if (saved && saved.trim()) {
         return saved.trim();
     }
-    const settingsVal = document.getElementById('settings-google-client-id')?.value?.trim();
-    if (settingsVal && !settingsVal.includes('levmtlpqku4dimbfe2hdpa5m40a7bleq')) return settingsVal;
-    const inputVal = document.getElementById('google-client-id-input')?.value?.trim();
-    if (inputVal && !inputVal.includes('levmtlpqku4dimbfe2hdpa5m40a7bleq')) return inputVal;
     return DEFAULT_GOOGLE_CLIENT_ID;
 }
 
@@ -844,6 +918,7 @@ function isUserSignedIn() {
 }
 
 function isGoogleSessionValid() {
+    if (localStorage.getItem('cybernote_logged_out') === '1') return false;
     const expiry = parseInt(localStorage.getItem('cybernote_google_token_expiry') || '0', 10);
     const token = state.googleAccessToken || localStorage.getItem('cybernote_google_token');
     return Boolean(token && expiry > Date.now());
@@ -1264,14 +1339,7 @@ function initGoogleAuth() {
     setupSessionExpiryListeners();
     checkTokenRelayAvailable().catch(() => false);
 
-    // 1. Sync Client ID in settings
-    const effId = getEffectiveGoogleClientId();
-    const in1 = document.getElementById('google-client-id-input');
-    if (in1) in1.value = effId;
-    const in2 = document.getElementById('settings-google-client-id');
-    if (in2) in2.value = effId;
-
-    // 2. Check token expiry & restore active token / user state without popups
+    // 1. Check token expiry & restore active token / user state without popups
     const expiry = parseInt(localStorage.getItem('cybernote_google_token_expiry') || '0', 10);
     const savedToken = localStorage.getItem('cybernote_google_token');
     const savedUser = localStorage.getItem('cybernote_user');
@@ -1337,33 +1405,57 @@ function initGoogleAuth() {
 }
 
 
+const EYE_OPEN_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+
+function applyUsernameVisibility() {
+    const isHidden = localStorage.getItem('cybernote_hide_username') === '1';
+    if (userProfileBadge) {
+        userProfileBadge.classList.toggle('username-hidden', isHidden);
+    }
+    const toggleBtn = document.getElementById('btn-toggle-username');
+    if (toggleBtn) {
+        toggleBtn.innerHTML = isHidden ? EYE_OFF_SVG : EYE_OPEN_SVG;
+        toggleBtn.title = isHidden ? 'Show name' : 'Hide name';
+        toggleBtn.setAttribute('aria-pressed', isHidden ? 'true' : 'false');
+    }
+}
+
+function toggleUsernameVisibility(e) {
+    if (e) e.stopPropagation();
+    const currentlyHidden = localStorage.getItem('cybernote_hide_username') === '1';
+    safeLocalStorageSet('cybernote_hide_username', currentlyHidden ? '0' : '1');
+    applyUsernameVisibility();
+}
+
 function updateGoogleUserUI() {
     const btnHeaderLogin = document.getElementById('btn-header-login');
     const btnHeaderSignout = document.getElementById('btn-header-signout');
     const btnSignout = document.getElementById('btn-drive-signout');
     const isExplicitlyLoggedOut = localStorage.getItem('cybernote_logged_out') === '1';
+    const hasValidSession = Boolean(state.googleUser && !isExplicitlyLoggedOut && isGoogleSessionValid());
 
-    if (state.googleUser && !isExplicitlyLoggedOut) {
-        // User is connected to CyberNote with their Google Account
+    if (hasValidSession) {
+        // User is actively connected with a valid Google OAuth token
         if (btnHeaderLogin) btnHeaderLogin.style.display = 'none';
-        if (btnGoogleLogin) btnGoogleLogin.style.display = 'none';
         if (btnHeaderSignout) btnHeaderSignout.style.display = 'inline-flex';
         if (userProfileBadge) {
             userProfileBadge.style.display = 'inline-flex';
             if (userAvatar) userAvatar.src = state.googleUser.picture || '';
             if (userName) userName.textContent = state.googleUser.name || state.googleUser.email || 'User';
+            applyUsernameVisibility();
         }
         if (btnSignout) btnSignout.style.display = 'inline-block';
-        updateDriveModalStatus(isGoogleSessionValid());
+        updateDriveModalStatus(true);
     } else {
-        // Explicitly Logged Out State
+        // Logged Out OR OAuth Session Expired -> clearly show Sign In / Reconnect state
+        const isExpiredSession = Boolean(state.googleUser && !isExplicitlyLoggedOut && !isGoogleSessionValid());
         if (btnHeaderLogin) {
             btnHeaderLogin.style.display = 'inline-flex';
             const span = btnHeaderLogin.querySelector('span');
-            if (span) span.textContent = 'Sign In';
-            btnHeaderLogin.title = 'Sign in with Google Drive';
+            if (span) span.textContent = isExpiredSession ? 'Reconnect' : 'Sign In';
+            btnHeaderLogin.title = isExpiredSession ? 'Session expired — Click to sign in again' : 'Sign in with Google Drive';
         }
-        if (btnGoogleLogin) btnGoogleLogin.style.display = 'inline-flex';
         if (btnHeaderSignout) btnHeaderSignout.style.display = 'none';
         if (userProfileBadge) userProfileBadge.style.display = 'none';
         if (userName) userName.textContent = 'Guest';
@@ -1381,12 +1473,19 @@ function updateDriveModalStatus(isSignedIn) {
     const detailEl = document.getElementById('drive-status-detail');
     const isExplicitlyLoggedOut = localStorage.getItem('cybernote_logged_out') === '1';
 
-    if (state.googleUser && !isExplicitlyLoggedOut) {
+    if (state.googleUser && !isExplicitlyLoggedOut && isGoogleSessionValid()) {
         if (nameEl) {
             nameEl.innerHTML = `<span style="color:var(--success);">● Connected:</span> ${escapeHtml(state.googleUser.name || '')} (${escapeHtml(state.googleUser.email || '')})`;
         }
         if (detailEl) {
             detailEl.textContent = 'Automatic Google Drive backup active. Changes are synced seamlessly.';
+        }
+    } else if (state.googleUser && !isExplicitlyLoggedOut) {
+        if (nameEl) {
+            nameEl.innerHTML = `<span style="color:var(--warning);">● Session Expired (Logged Out):</span> ${escapeHtml(state.googleUser.email || state.googleUser.name || '')}`;
+        }
+        if (detailEl) {
+            detailEl.textContent = 'Your Google Drive access token expired. Click Sign In / Reconnect to resume syncing.';
         }
     } else {
         if (nameEl) nameEl.textContent = 'Not Signed In';
@@ -1570,7 +1669,8 @@ async function fetchGoogleUserProfile() {
     return null;
 }
 
-function clearAllLocalNotesData() {
+function clearAllLocalNotesData(options = {}) {
+    const { clearTrash = true } = options;
     // 1. Clear active debounce timers
     if (state.driveSaveTimer) {
         clearTimeout(state.driveSaveTimer);
@@ -1619,7 +1719,7 @@ function clearAllLocalNotesData() {
     state.driveFolderId = null;
     state.driveFolderVerified = false;
     state.isSyncing = false;
-    if (typeof idbClearAll === 'function') idbClearAll();
+    if (typeof idbClearAll === 'function') idbClearAll({ includeMetadata: clearTrash });
 
     // 3. Clear all related localStorage entries
     localStorage.removeItem('cybernote_active');
@@ -1706,6 +1806,19 @@ async function signoutGoogle() {
         } catch (e) {}
     }
 
+    if (tokenRefreshTimer) {
+        clearTimeout(tokenRefreshTimer);
+        tokenRefreshTimer = null;
+    }
+    if (tokenPreExpirySyncTimer) {
+        clearTimeout(tokenPreExpirySyncTimer);
+        tokenPreExpirySyncTimer = null;
+    }
+    if (manifestUploadTimer) {
+        clearTimeout(manifestUploadTimer);
+        manifestUploadTimer = null;
+    }
+
     state.googleAccessToken = null;
     state.googleUser = null;
     state.driveFolderVerified = false;
@@ -1716,13 +1829,29 @@ async function signoutGoogle() {
     localStorage.removeItem('cybernote_user_email');
     localStorage.setItem('cybernote_logged_out', '1');
 
-    // Completely wipe all local notes so another user or account cannot see or backup them!
-    clearAllLocalNotesData();
+    const cleanAllLocal = confirm(
+        'Sign Out: Do you want to clear Local Trash and all offline browser data as well?\n\n• OK (Yes): Clean everything (recommended for shared PCs)\n• Cancel (No): Sign out without deleting Local Trash'
+    );
+
+    // Completely wipe all active session notes so another account cannot see or sync them
+    clearAllLocalNotesData({ clearTrash: cleanAllLocal });
+    if (cleanAllLocal) {
+        trashItemsCache = [];
+        localStorage.removeItem(TRASH_STORAGE_KEY);
+        if (typeof idbDeleteMetadata === 'function') idbDeleteMetadata(TRASH_STORAGE_KEY);
+        localStorage.removeItem('cybernote_offline_sync_pending');
+        updateTrashCountBadge(0);
+        if (typeof isTrashViewActive === 'function' && isTrashViewActive()) {
+            renderTrashView();
+        }
+    } else if (typeof idbPutMetadata === 'function') {
+        idbPutMetadata(TRASH_STORAGE_KEY, getTrashItems());
+    }
 
     updateGoogleUserUI();
     closeDriveModal();
-    setSyncStatus('live', 'Signed out from Google Drive');
-    showToast('Signed out. Local notes cleared.', 'info');
+    setSyncStatus('offline', 'Signed out from Google Drive');
+    showToast(cleanAllLocal ? 'Signed out. All local notes & Trash cleared.' : 'Signed out. Local Trash kept on this browser.', 'info');
 }
 
 function confirmClearAllLocalData() {
@@ -1733,7 +1862,13 @@ function confirmClearAllLocalData() {
     localStorage.removeItem('cybernote_google_token_expiry');
     localStorage.removeItem('cybernote_google_refresh_token');
     localStorage.removeItem('cybernote_offline_sync_pending');
-    clearAllLocalNotesData();
+    trashItemsCache = [];
+    localStorage.removeItem('cybernote_trash_items');
+    localStorage.removeItem('cybernote_gh_last_sha');
+    localStorage.removeItem('cybernote_gh_note_hashes');
+    localStorage.removeItem('cybernote_gh_deleted_map');
+    clearAllLocalNotesData({ clearTrash: true });
+    updateTrashCountBadge(0);
     if (typeof closeSettingsModal === 'function') closeSettingsModal();
     showToast('All local browser data cleared.', 'info');
 }
@@ -1815,15 +1950,60 @@ function deduplicateNodes() {
     }
 }
 
-function markNodeDeleted(nodeId) {
+const GH_DELETED_MAP_KEY = 'cybernote_gh_deleted_map';
+const GH_DELETED_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+function getGitHubDeletedMap() {
+    let map = {};
+    try {
+        const raw = localStorage.getItem(GH_DELETED_MAP_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
+        }
+    } catch (e) {
+        map = {};
+    }
+    const cutoff = Date.now() - GH_DELETED_RETENTION_MS;
+    const entries = Object.entries(map)
+        .filter(([id, ts]) => id && typeof ts === 'number' && ts >= cutoff)
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 1000);
+    return Object.fromEntries(entries);
+}
+
+function saveGitHubDeletedMap(map) {
+    safeLocalStorageSet(GH_DELETED_MAP_KEY, JSON.stringify(map || {}));
+}
+
+function markNodeDeleted(nodeId, deletedAt = Date.now()) {
     if (!state.deletedNodeIds) state.deletedNodeIds = new Set();
     state.deletedNodeIds.add(nodeId);
     try {
         localStorage.removeItem(`cybernote_node_${nodeId}`);
         localStorage.setItem('cybernote_deleted_nodes', JSON.stringify(Array.from(state.deletedNodeIds).slice(-500)));
+        const ghMap = getGitHubDeletedMap();
+        ghMap[nodeId] = Math.max(ghMap[nodeId] || 0, deletedAt);
+        saveGitHubDeletedMap(ghMap);
     } catch (e) {}
     if (typeof idbDeleteNote === 'function') idbDeleteNote(nodeId);
     if (typeof idbEnqueueSync === 'function') idbEnqueueSync(nodeId, 'delete');
+}
+
+function unmarkNodeDeleted(nodeId) {
+    if (state.deletedNodeIds && state.deletedNodeIds.has(nodeId)) {
+        state.deletedNodeIds.delete(nodeId);
+        try {
+            localStorage.setItem('cybernote_deleted_nodes', JSON.stringify(Array.from(state.deletedNodeIds).slice(-500)));
+        } catch (e) {}
+    }
+    try {
+        const ghMap = getGitHubDeletedMap();
+        if (ghMap[nodeId]) {
+            delete ghMap[nodeId];
+            saveGitHubDeletedMap(ghMap);
+        }
+    } catch (e) {}
 }
 
 // --- True Two-Way Cloud Sync with Google Drive (Multi-Device Auto-Sync) ---
@@ -2421,8 +2601,244 @@ async function listDriveCyberNoteFiles(folderId) {
     return files;
 }
 
+// ==========================================================================
+// CONCURRENT EDIT DIFF ENGINE & NOTIFICATION DOT (Replace / No / New Line)
+// ==========================================================================
+const pendingDiffConflicts = new Map(); // nodeId -> { localNode, cloudNode, fileInfo, source }
+let activeDiffConflictId = null;
+
+function setDownloadNewEditIndicator(hasNewEdits, count = 0) {
+    const btn = document.getElementById('btn-drive-download');
+    const dot = document.getElementById('drive-download-dot');
+    if (dot) dot.style.display = hasNewEdits ? 'inline-block' : 'none';
+    if (btn) {
+        btn.classList.toggle('has-new-edits', hasNewEdits);
+        btn.title = hasNewEdits
+            ? `New edit available (${count}) on Google Drive — Click Download to review`
+            : 'Download from Google Drive - Pull latest notes from cloud';
+    }
+}
+
+function htmlToReadableLines(html) {
+    if (!html) return [];
+    let normalized = String(html)
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<\/(p|div|li|h[1-6]|tr|blockquote|pre)>/gi, '\n')
+        .replace(/<hr\s*\/?>/gi, '\n---\n');
+    const tmp = document.createElement('div');
+    tmp.innerHTML = normalized;
+    const text = (tmp.textContent || tmp.innerText || '').replace(/\r\n/g, '\n');
+    const lines = text.split('\n');
+    while (lines.length > 0 && lines[lines.length - 1] === '') {
+        lines.pop();
+    }
+    return lines;
+}
+
+function computeLineDiff(localLines, cloudLines) {
+    const a = localLines || [];
+    const b = cloudLines || [];
+    const m = a.length;
+    const n = b.length;
+
+    // Fast fallback for very large notes
+    if (m * n > 160000) {
+        const ops = [];
+        const maxLen = Math.max(m, n);
+        for (let i = 0; i < maxLen; i++) {
+            if (i < m && i < n && a[i] === b[i]) {
+                ops.push({ type: 'context', text: a[i] });
+            } else {
+                if (i < m) ops.push({ type: 'removed', text: a[i] });
+                if (i < n) ops.push({ type: 'added', text: b[i] });
+            }
+        }
+        return ops;
+    }
+
+    const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+        for (let j = n - 1; j >= 0; j--) {
+            dp[i][j] = a[i] === b[j]
+                ? 1 + dp[i + 1][j + 1]
+                : Math.max(dp[i + 1][j], dp[i][j + 1]);
+        }
+    }
+
+    const ops = [];
+    let i = 0, j = 0;
+    while (i < m && j < n) {
+        if (a[i] === b[j]) {
+            ops.push({ type: 'context', text: a[i] });
+            i++;
+            j++;
+        } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+            ops.push({ type: 'removed', text: a[i] });
+            i++;
+        } else {
+            ops.push({ type: 'added', text: b[j] });
+            j++;
+        }
+    }
+    while (i < m) ops.push({ type: 'removed', text: a[i++] });
+    while (j < n) ops.push({ type: 'added', text: b[j++] });
+    return ops;
+}
+
+function buildNewLineMergedHtml(diffOps, existingLocalHtml = '') {
+    const hasRichElements = /<(img|table|pre|svg|span|strong|em|u|s|code|blockquote|ul|ol|div\s+class=)/i.test(existingLocalHtml || '');
+    if (hasRichElements && existingLocalHtml) {
+        const addedParagraphs = diffOps
+            .filter(op => op.type === 'added' && (op.text || '').trim() !== '')
+            .map(op => `<p>${escapeHtml(op.text)}</p>`)
+            .join('');
+        return addedParagraphs ? `${existingLocalHtml}${addedParagraphs}` : existingLocalHtml;
+    }
+
+    const paragraphs = [];
+    for (const op of diffOps) {
+        // Keep context & local lines, and insert incoming cloud lines right below on new lines
+        const lineText = op.text || '';
+        paragraphs.push(lineText ? `<p>${escapeHtml(lineText)}</p>` : '<p><br></p>');
+    }
+    return paragraphs.length > 0 ? paragraphs.join('') : '<p><br></p>';
+}
+
+function closeNoteDiffConflictModal() {
+    const modal = document.getElementById('note-diff-conflict-modal');
+    if (modal) modal.style.display = 'none';
+    activeDiffConflictId = null;
+}
+
+function openNextDiffConflictModal() {
+    if (pendingDiffConflicts.size === 0) {
+        setDownloadNewEditIndicator(false, 0);
+        closeNoteDiffConflictModal();
+        return;
+    }
+
+    const [nodeId, conflict] = pendingDiffConflicts.entries().next().value;
+    activeDiffConflictId = nodeId;
+
+    const modal = document.getElementById('note-diff-conflict-modal');
+    const titleEl = document.getElementById('diff-modal-title');
+    const subEl = document.getElementById('diff-modal-subtitle');
+    const queueBadge = document.getElementById('diff-modal-queue-badge');
+    const linesContainer = document.getElementById('diff-lines-container');
+    if (!modal || !linesContainer) return;
+
+    const { localNode, cloudNode, fileInfo } = conflict;
+    if (titleEl) titleEl.textContent = `Edit Conflict: ${localNode.title || 'Untitled Note'}`;
+    if (subEl) {
+        const localDt = new Date(localNode.updated_at || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const cloudDt = new Date(cloudNode.updated_at || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        subEl.textContent = `Local (${localDt}) vs Cloud (${cloudDt}) — Choose Replace, No, or New Line:`;
+    }
+    if (queueBadge) {
+        queueBadge.style.display = pendingDiffConflicts.size > 1 ? 'inline-block' : 'none';
+        queueBadge.textContent = `${pendingDiffConflicts.size} conflict(s) remaining`;
+    }
+
+    const localLines = htmlToReadableLines(localNode.content || '');
+    const cloudLines = htmlToReadableLines(cloudNode.content || '');
+    const diffOps = computeLineDiff(localLines, cloudLines);
+
+    linesContainer.innerHTML = '';
+    if ((localNode.title || '') !== (cloudNode.title || '')) {
+        const tRem = document.createElement('div');
+        tRem.className = 'diff-line-row diff-line-removed';
+        tRem.innerHTML = `<span class="diff-line-prefix">-</span><span class="diff-line-text">Title: ${escapeHtml(localNode.title || '')}</span>`;
+        const tAdd = document.createElement('div');
+        tAdd.className = 'diff-line-row diff-line-added';
+        tAdd.innerHTML = `<span class="diff-line-prefix">+</span><span class="diff-line-text">Title: ${escapeHtml(cloudNode.title || '')}</span>`;
+        linesContainer.appendChild(tRem);
+        linesContainer.appendChild(tAdd);
+    }
+
+    for (const op of diffOps) {
+        const row = document.createElement('div');
+        const cls = op.type === 'removed' ? 'diff-line-removed' : (op.type === 'added' ? 'diff-line-added' : 'diff-line-context');
+        const prefix = op.type === 'removed' ? '-' : (op.type === 'added' ? '+' : ' ');
+        row.className = `diff-line-row ${cls}`;
+        row.innerHTML = `<span class="diff-line-prefix">${prefix}</span><span class="diff-line-text">${escapeHtml(op.text || ' ')}</span>`;
+        linesContainer.appendChild(row);
+    }
+
+    const finalizeAndContinue = () => {
+        pendingDiffConflicts.delete(nodeId);
+        setDownloadNewEditIndicator(pendingDiffConflicts.size > 0, pendingDiffConflicts.size);
+        closeNoteDiffConflictModal();
+        saveLocalNodesBackup();
+        renderTree();
+        if (pendingDiffConflicts.size > 0) {
+            setTimeout(openNextDiffConflictModal, 80);
+        }
+    };
+
+    const btnReplace = document.getElementById('btn-diff-replace');
+    const btnNo = document.getElementById('btn-diff-no');
+    const btnNewLine = document.getElementById('btn-diff-new-line');
+
+    if (btnReplace) {
+        btnReplace.onclick = () => {
+            Object.assign(localNode, cloudNode);
+            localNode._contentLoaded = true;
+            localNode._userEditedThisSession = false;
+            localNode._offlineEdited = false;
+            if (fileInfo?.modifiedTime) localNode._lastCloudModifiedTime = fileInfo.modifiedTime;
+            localNode._lastSyncedSig = `${localNode.title || ''}|${localNode.tags || ''}|${localNode.content || ''}`;
+            if (state.pendingUploadNodeIds) state.pendingUploadNodeIds.delete(nodeId);
+            idbPutNote(localNode);
+            try { localStorage.setItem(`cybernote_node_${nodeId}`, JSON.stringify(localNode)); } catch (e) {}
+            if (state.activeNodeId === nodeId) {
+                noteTitleInput.value = localNode.title || '';
+                setEditorContent(localNode.content || '');
+                updateWordStats();
+            }
+            finalizeAndContinue();
+            showToast('✓ Replaced with Cloud version.', 'success');
+        };
+    }
+
+    if (btnNo) {
+        btnNo.onclick = () => {
+            if (fileInfo?.modifiedTime) localNode._lastCloudModifiedTime = fileInfo.modifiedTime;
+            finalizeAndContinue();
+            if (conflict.source === 'upload') {
+                uploadSingleNodeToDrive(nodeId, true, { skipConflictCheck: true }).catch(() => {});
+            }
+            showToast('Kept local note version.', 'info');
+        };
+    }
+
+    if (btnNewLine) {
+        btnNewLine.onclick = () => {
+            const mergedHtml = buildNewLineMergedHtml(diffOps, localNode.content || '');
+            localNode.content = mergedHtml;
+            localNode.updated_at = Date.now();
+            localNode._contentLoaded = true;
+            localNode._userEditedThisSession = false;
+            localNode._offlineEdited = false;
+            if (fileInfo?.modifiedTime) localNode._lastCloudModifiedTime = fileInfo.modifiedTime;
+            idbPutNote(localNode);
+            try { localStorage.setItem(`cybernote_node_${nodeId}`, JSON.stringify(localNode)); } catch (e) {}
+            if (state.activeNodeId === nodeId) {
+                setEditorContent(mergedHtml);
+                updateWordStats();
+            }
+            finalizeAndContinue();
+            uploadSingleNodeToDrive(nodeId, true, { skipConflictCheck: true }).catch(() => {});
+            showToast('✓ Merged Cloud edit on a new line below!', 'success');
+        };
+    }
+
+    modal.style.display = 'flex';
+}
+window.openNextDiffConflictModal = openNextDiffConflictModal;
+window.closeNoteDiffConflictModal = closeNoteDiffConflictModal;
+
 // Upload a single note to Drive using reliable 2-step REST (POST metadata + PATCH payload)
-async function uploadNodeToDrive(folderId, node) {
+async function uploadNodeToDrive(folderId, node, options = {}) {
     if (!node || !node.id) return null;
     // Always flush active DOM editor content into node if currently editing this note
     if (state.activeNodeId === node.id && !state.isReadOnly) {
@@ -2464,6 +2880,46 @@ async function uploadNodeToDrive(folderId, node) {
     }
 
     if (fileId) {
+        // Check if another device updated this file on Drive since our last sync
+        if (!options.skipConflictCheck && node._lastCloudModifiedTime) {
+            try {
+                const metaCheck = await driveApiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,modifiedTime`);
+                if (metaCheck && metaCheck.ok) {
+                    const metaInfo = await metaCheck.json();
+                    if (metaInfo?.modifiedTime && metaInfo.modifiedTime !== node._lastCloudModifiedTime) {
+                        const remoteRes = await driveApiFetch(`https://www.googleapis.com/drive/v3/files/${fileId}?alt=media`);
+                        if (remoteRes && remoteRes.ok) {
+                            let cloudNode = await remoteRes.json().catch(() => null);
+                            if (cloudNode && cloudNode.e2ee === true) {
+                                const pass = state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass');
+                                if (pass && window.crypto?.subtle) {
+                                    cloudNode = JSON.parse(await decryptData(cloudNode, pass));
+                                } else {
+                                    cloudNode = null;
+                                }
+                            }
+                            if (cloudNode && cloudNode.id && (cloudNode.content !== node.content || (cloudNode.title || '') !== (node.title || ''))) {
+                                pendingDiffConflicts.set(node.id, {
+                                    localNode: node,
+                                    cloudNode,
+                                    fileInfo: { id: fileId, modifiedTime: metaInfo.modifiedTime },
+                                    source: 'upload'
+                                });
+                                setDownloadNewEditIndicator(true, pendingDiffConflicts.size);
+                                showToast(`New edit available on Drive for "${node.title || 'Untitled'}"`, 'warning');
+                                openNextDiffConflictModal();
+                                const conflictErr = new Error('DIFF_CONFLICT');
+                                conflictErr.isDiffConflict = true;
+                                throw conflictErr;
+                            }
+                        }
+                    }
+                }
+            } catch (checkErr) {
+                if (checkErr && checkErr.isDiffConflict) throw checkErr;
+            }
+        }
+
         // Update existing file content via PATCH media
         const patchRes = await driveApiFetch(`https://www.googleapis.com/upload/drive/v3/files/${fileId}?uploadType=media&fields=id,modifiedTime`, {
             method: 'PATCH',
@@ -2687,7 +3143,7 @@ async function downloadTreeManifestFromDrive() {
 }
 
 // Upload a single note to Google Drive (on-demand per-note save)
-async function uploadSingleNodeToDrive(nodeId, silent = true) {
+async function uploadSingleNodeToDrive(nodeId, silent = true, options = {}) {
     if (!nodeId) return;
     const valid = await ensureGoogleTokenValid({ interactive: !silent });
     if (!valid) return;
@@ -2699,7 +3155,7 @@ async function uploadSingleNodeToDrive(nodeId, silent = true) {
 
     try {
         const folderId = await ensureDriveCyberNoteFolder();
-        await uploadNodeToDrive(folderId, node);
+        await uploadNodeToDrive(folderId, node, options);
         node._lastSyncedSig = `${node.title || ''}|${node.tags || ''}|${node.content || ''}`;
         node._userEditedThisSession = false;
         node._offlineEdited = false;
@@ -2718,7 +3174,7 @@ async function uploadSingleNodeToDrive(nodeId, silent = true) {
         setSyncStatus('live', `Drive Synced (${nowStr})`);
         if (!silent) showToast(`✓ Note "${node.title || 'Untitled'}" saved to Drive!`);
     } catch (err) {
-        if (err && err.isSessionExpired) return;
+        if (err && (err.isSessionExpired || err.isDiffConflict)) return;
         console.error(`Failed to save note ${nodeId} to Drive:`, err);
         if (state.pendingUploadNodeIds) {
             state.pendingUploadNodeIds.add(nodeId);
@@ -3201,6 +3657,8 @@ async function downloadAllNotesFromDrive(silent = false, { manageOverlay = true,
             // 3. No local changes are pending upload
             // 4. Exact cloud modifiedTime matches the cached _lastCloudModifiedTime
             const canSkipDelta = !forceDownload && silent && !isLocalPending && localNode &&
+                !localNode._userEditedThisSession &&
+                !localNode._offlineEdited &&
                 localNode._contentLoaded !== false &&
                 typeof localNode.content === 'string' &&
                 localNode._lastCloudModifiedTime &&
@@ -3255,14 +3713,43 @@ async function downloadAllNotesFromDrive(silent = false, { manageOverlay = true,
                             const cloudTime = cloudNode.updated_at || cloudNode.created_at || 0;
                             const localTime = localNode.updated_at || localNode.created_at || 0;
                             const isLocalPending = state.pendingUploadNodeIds && state.pendingUploadNodeIds.has(cloudNode.id);
-                            
-                            // Only overwrite pending local edits if forceDownload is true or cloud is strictly newer
-                            if (forceDownload || !isLocalPending || cloudTime > localTime) {
+                            const localSig = `${localNode.title || ''}|${localNode.tags || ''}|${localNode.content || ''}`;
+                            const hasLocalUnsyncedEdit = Boolean(
+                                isLocalPending ||
+                                localNode._userEditedThisSession ||
+                                localNode._offlineEdited ||
+                                (localNode._lastSyncedSig && localSig !== localNode._lastSyncedSig)
+                            );
+                            const remoteChanged = Boolean(
+                                cloudNode.content !== localNode.content ||
+                                (cloudNode.title || '') !== (localNode.title || '')
+                            );
+                            const isNewCloudRev = Boolean(
+                                !localNode._lastCloudModifiedTime ||
+                                (fileInfo?.modifiedTime && fileInfo.modifiedTime !== localNode._lastCloudModifiedTime)
+                            );
+
+                            if (hasLocalUnsyncedEdit && remoteChanged && isNewCloudRev) {
+                                // Concurrent edit on both devices -> queue line-by-line diff conflict
+                                pendingDiffConflicts.set(cloudNode.id, {
+                                    localNode,
+                                    cloudNode,
+                                    fileInfo,
+                                    source: 'download'
+                                });
+                                setDownloadNewEditIndicator(true, pendingDiffConflicts.size);
+                                localNode._contentLoaded = true;
+                                downloadedCount++;
+                                return;
+                            } else if (forceDownload || !isLocalPending || cloudTime > localTime) {
                                 Object.assign(localNode, cloudNode);
                                 if (isLocalPending && (forceDownload || cloudTime > localTime)) {
                                     state.pendingUploadNodeIds.delete(cloudNode.id);
                                 }
                                 updatedCount++;
+                                if (silent && remoteChanged && isNewCloudRev) {
+                                    showToast(`New edit synced from Drive: "${cloudNode.title || 'Untitled'}"`, 'info');
+                                }
                             }
                             localNode._contentLoaded = true;
                         }
@@ -3344,7 +3831,16 @@ async function downloadAllNotesFromDrive(silent = false, { manageOverlay = true,
         setSyncStatus('live', `Drive Synced (${nowStr})`);
 
         const summary = `✓ ${totalNotes} notes downloaded from Drive!`;
-        if (!silent) {
+        if (pendingDiffConflicts.size > 0) {
+            setDownloadNewEditIndicator(true, pendingDiffConflicts.size);
+            if (!silent) {
+                if (manageOverlay) hideSyncOverlay();
+                openNextDiffConflictModal();
+            } else {
+                showToast(`New edit available on Drive (${pendingDiffConflicts.size}) — Click Download to review diff.`, 'warning');
+            }
+        } else if (!silent) {
+            setDownloadNewEditIndicator(false, 0);
             if (logDiv) logDiv.innerHTML = `<span style="color:var(--success); font-weight:600;">${summary}</span>`;
             if (manageOverlay) hideSyncOverlay();
             showToast(summary);
@@ -3496,7 +3992,6 @@ async function triggerTwoWaySync(silent = false) {
     if (state.isSyncing) return;
 
     const syncBtns = [
-        document.getElementById('btn-header-sync'),
         document.getElementById('btn-sidebar-sync'),
         document.getElementById('btn-settings-sync-now')
     ].filter(Boolean);
@@ -3660,6 +4155,7 @@ async function triggerDriveSave() {
         }, 500);
     }
 }
+window.triggerDriveSave = triggerDriveSave;
 
 // ---- Header "Download" Button Handler ----
 async function triggerDriveDownload() {
@@ -3677,7 +4173,11 @@ async function triggerDriveDownload() {
     if (txt) txt.textContent = 'Downloading...';
 
     try {
-        await downloadAllNotesFromDrive(false, { forceDownload: true, manageOverlay: true });
+        if (pendingDiffConflicts.size > 0) {
+            openNextDiffConflictModal();
+            return;
+        }
+        await downloadAllNotesFromDrive(false, { forceDownload: false, manageOverlay: true });
     } finally {
         setTimeout(() => {
             if (btn) btn.classList.remove('syncing');
@@ -3698,7 +4198,6 @@ async function syncActiveNoteDirectly(options = {}) {
     isSyncButtonPressed = true;
 
     const syncButtons = [
-        document.getElementById('btn-sync-active-note'),
         document.getElementById('btn-sync-active-note-meta'),
         document.getElementById('m-btn-sync-note')
     ].filter(Boolean);
@@ -4253,20 +4752,73 @@ async function idbGetAllNotes() {
     }
 }
 
-async function idbClearAll() {
+async function idbClearAll(options = {}) {
+    const { includeMetadata = true } = options;
     try {
         const db = await openCyberNoteIDB();
         if (!db) return;
+        const stores = includeMetadata ? ['notes', 'sync_queue', 'metadata'] : ['notes', 'sync_queue'];
         return new Promise((resolve) => {
-            const tx = db.transaction(['notes', 'sync_queue', 'metadata'], 'readwrite');
+            const tx = db.transaction(stores, 'readwrite');
             tx.objectStore('notes').clear();
             tx.objectStore('sync_queue').clear();
-            tx.objectStore('metadata').clear();
+            if (includeMetadata) tx.objectStore('metadata').clear();
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => resolve(false);
         });
     } catch (e) {
         console.warn('idbClearAll notice:', e);
+    }
+}
+
+async function idbPutMetadata(key, value) {
+    if (!key) return false;
+    try {
+        const db = await openCyberNoteIDB();
+        if (!db) return false;
+        return new Promise((resolve) => {
+            const tx = db.transaction('metadata', 'readwrite');
+            tx.objectStore('metadata').put({ key, value, updatedAt: Date.now() });
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+        });
+    } catch (e) {
+        console.warn('idbPutMetadata notice:', e);
+        return false;
+    }
+}
+
+async function idbGetMetadata(key) {
+    if (!key) return null;
+    try {
+        const db = await openCyberNoteIDB();
+        if (!db) return null;
+        return new Promise((resolve) => {
+            const tx = db.transaction('metadata', 'readonly');
+            const req = tx.objectStore('metadata').get(key);
+            req.onsuccess = () => resolve(req.result ? req.result.value : null);
+            req.onerror = () => resolve(null);
+        });
+    } catch (e) {
+        console.warn('idbGetMetadata notice:', e);
+        return null;
+    }
+}
+
+async function idbDeleteMetadata(key) {
+    if (!key) return false;
+    try {
+        const db = await openCyberNoteIDB();
+        if (!db) return false;
+        return new Promise((resolve) => {
+            const tx = db.transaction('metadata', 'readwrite');
+            tx.objectStore('metadata').delete(key);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+        });
+    } catch (e) {
+        console.warn('idbDeleteMetadata notice:', e);
+        return false;
     }
 }
 
@@ -4482,11 +5034,19 @@ async function loadLocalNodes() {
     }
 
     renderTree();
+    restoreLastActiveView();
+}
+
+function restoreLastActiveView(fallbackId = null) {
     const lastActive = localStorage.getItem('cybernote_active');
     if (window.location.hash === '#all-notes' || lastActive === '__all_notes__') {
         showAllNotesView();
+    } else if (window.location.hash === '#trash' || lastActive === '__trash__') {
+        showTrashView();
     } else if (lastActive && state.nodes.has(lastActive)) {
         selectNode(lastActive);
+    } else if (fallbackId && state.nodes.has(fallbackId)) {
+        selectNode(fallbackId);
     } else if (state.nodes.size > 0) {
         selectNode(state.nodes.keys().next().value);
     } else {
@@ -4545,18 +5105,7 @@ async function loadTree() {
         saveLocalNodesBackup();
         renderTree();
 
-        const lastActive = localStorage.getItem('cybernote_active');
-        if (window.location.hash === '#all-notes' || lastActive === '__all_notes__') {
-            showAllNotesView();
-        } else if (lastActive && state.nodes.has(lastActive)) {
-            selectNode(lastActive);
-        } else if (serverNodes.length > 0) {
-            selectNode(serverNodes[0].id);
-        } else if (state.nodes.size > 0) {
-            selectNode(state.nodes.keys().next().value);
-        } else {
-            selectNode(null);
-        }
+        restoreLastActiveView(serverNodes.length > 0 ? serverNodes[0].id : null);
     } catch (err) {
         console.error('Failed to load nodes from server:', err);
     }
@@ -4794,8 +5343,179 @@ function highlightSearchMatchInEditor(query) {
 }
 
 // --- Tree Hierarchy Rendering ---
+let draggedTreeNodeId = null;
+let isTreeDragActive = false;
+let pendingTreeRender = false;
+let touchDragState = null;
+
+function clearTreeDragIndicators() {
+    document.querySelectorAll('.tree-node.dragging, .tree-node.drag-over-top, .tree-node.drag-over-bottom, .tree-node.drag-over-inside').forEach(el => {
+        el.classList.remove('dragging', 'drag-over-top', 'drag-over-bottom', 'drag-over-inside');
+    });
+    if (treeContainer) treeContainer.classList.remove('drag-over-root');
+}
+
+function finishTreeDragSession() {
+    draggedTreeNodeId = null;
+    isTreeDragActive = false;
+    clearTreeDragIndicators();
+    if (touchDragState) {
+        if (touchDragState.timer) clearTimeout(touchDragState.timer);
+        if (touchDragState.ghostEl) touchDragState.ghostEl.remove();
+        touchDragState = null;
+    }
+    if (pendingTreeRender) {
+        pendingTreeRender = false;
+        renderTree();
+    }
+}
+
+function computeTreeDropZone(itemEl, clientY, targetNode) {
+    const rect = itemEl.getBoundingClientRect();
+    const relY = clientY - rect.top;
+    const ratio = rect.height > 0 ? relY / rect.height : 0.5;
+    const isFolder = !!(targetNode && (targetNode.is_folder || targetNode.icon === 'folder'));
+    const topThreshold = isFolder ? 0.25 : 0.35;
+    const bottomThreshold = isFolder ? 0.75 : 0.65;
+    if (ratio < topThreshold) return 'before';
+    if (ratio > bottomThreshold) return 'after';
+    return 'inside';
+}
+
+function applyTreeDropHighlight(itemEl, dropZone) {
+    clearTreeDragIndicators();
+    if (!itemEl) return;
+    if (dropZone === 'before') itemEl.classList.add('drag-over-top');
+    else if (dropZone === 'after') itemEl.classList.add('drag-over-bottom');
+    else itemEl.classList.add('drag-over-inside');
+}
+
+function isDescendantNode(possibleDescendantId, ancestorId) {
+    let cur = state.nodes.get(possibleDescendantId);
+    while (cur && cur.parent_id) {
+        if (cur.parent_id === ancestorId) return true;
+        cur = state.nodes.get(cur.parent_id);
+    }
+    return false;
+}
+
+function moveTreeNodeByDrop(sourceId, targetId, dropZone) {
+    if (!sourceId || !state.nodes.has(sourceId)) return;
+    if (sourceId === targetId) return;
+    if (targetId && isDescendantNode(targetId, sourceId)) {
+        showToast('Cannot move a folder into its own sub-item.', 'warning');
+        return;
+    }
+
+    const sourceNode = state.nodes.get(sourceId);
+    const oldParentId = sourceNode.parent_id || null;
+    let newParentId = null;
+
+    if (dropZone === 'root') {
+        newParentId = null;
+    } else if (dropZone === 'inside') {
+        if (!targetId || !state.nodes.has(targetId)) return;
+        newParentId = targetId;
+    } else {
+        const targetNode = targetId ? state.nodes.get(targetId) : null;
+        if (!targetNode) return;
+        newParentId = targetNode.parent_id || null;
+        if (!!sourceNode.is_pinned !== !!targetNode.is_pinned && oldParentId === newParentId) {
+            showToast('Pinned notes stay at the top. Pin/unpin a note to move between groups.', 'info');
+            return;
+        }
+    }
+
+    sourceNode.parent_id = newParentId;
+    sourceNode.updated_at = Date.now();
+
+    const sortSiblings = (a, b) => {
+        const aPinned = a.is_pinned ? 1 : 0;
+        const bPinned = b.is_pinned ? 1 : 0;
+        if (aPinned !== bPinned) return bPinned - aPinned;
+        return (Number(a.position) || 0) - (Number(b.position) || 0);
+    };
+
+    const newSiblings = Array.from(state.nodes.values())
+        .filter(n => (n.parent_id || null) === newParentId && n.id !== sourceId)
+        .sort(sortSiblings);
+
+    if (dropZone === 'before' || dropZone === 'after') {
+        const targetIdx = newSiblings.findIndex(n => n.id === targetId);
+        if (targetIdx !== -1) {
+            const insertIdx = dropZone === 'before' ? targetIdx : targetIdx + 1;
+            newSiblings.splice(insertIdx, 0, sourceNode);
+        } else {
+            newSiblings.push(sourceNode);
+        }
+    } else {
+        newSiblings.push(sourceNode);
+    }
+
+    newSiblings.forEach((n, idx) => {
+        if (n.id === sourceId || n.position !== idx) {
+            n.position = idx;
+            sendDeltaPatch(n.id, { parent_id: n.parent_id || null, position: n.position });
+        }
+    });
+
+    if (oldParentId !== newParentId) {
+        const oldSiblings = Array.from(state.nodes.values())
+            .filter(n => (n.parent_id || null) === oldParentId)
+            .sort(sortSiblings);
+        oldSiblings.forEach((n, idx) => {
+            if (n.position !== idx) {
+                n.position = idx;
+                sendDeltaPatch(n.id, { position: n.position });
+            }
+        });
+    }
+
+    if (dropZone === 'inside' && targetId) {
+        state.expandedNodes.add(targetId);
+        localStorage.setItem('cybernote_expanded', JSON.stringify(Array.from(state.expandedNodes)));
+    }
+
+    saveLocalNodesBackup();
+    renderTree();
+    scheduleDriveAutoBackup();
+    scheduleManifestUploadToDrive();
+    scheduleGitHubAutoSync();
+}
+
 function renderTree() {
+    if (isTreeDragActive) {
+        pendingTreeRender = true;
+        return;
+    }
     treeContainer.innerHTML = '';
+
+    if (!treeContainer.dataset.dndInit) {
+        treeContainer.dataset.dndInit = '1';
+        treeContainer.addEventListener('dragover', (e) => {
+            if (!draggedTreeNodeId) return;
+            if (!e.target.closest('.tree-node')) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+                clearTreeDragIndicators();
+                treeContainer.classList.add('drag-over-root');
+            }
+        });
+        treeContainer.addEventListener('dragleave', (e) => {
+            if (!treeContainer.contains(e.relatedTarget)) {
+                treeContainer.classList.remove('drag-over-root');
+            }
+        });
+        treeContainer.addEventListener('drop', (e) => {
+            const srcId = draggedTreeNodeId || e.dataTransfer?.getData('text/plain');
+            if (!srcId) return;
+            if (!e.target.closest('.tree-node')) {
+                e.preventDefault();
+                finishTreeDragSession();
+                moveTreeNodeByDrop(srcId, null, 'root');
+            }
+        });
+    }
 
     const childrenMap = new Map();
     for (const node of state.nodes.values()) {
@@ -4809,7 +5529,7 @@ function renderTree() {
             const aPinned = a.is_pinned ? 1 : 0;
             const bPinned = b.is_pinned ? 1 : 0;
             if (aPinned !== bPinned) return bPinned - aPinned;
-            return a.position - b.position;
+            return (Number(a.position) || 0) - (Number(b.position) || 0);
         });
     }
 
@@ -4929,6 +5649,135 @@ function renderTree() {
             item.appendChild(actions);
 
             item.dataset.id = node.id;
+            item.draggable = true;
+            item.addEventListener('dragstart', (e) => {
+                const evtTarget = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+                if (evtTarget && evtTarget.closest('.tree-btn, .tree-arrow')) {
+                    e.preventDefault();
+                    return;
+                }
+                draggedTreeNodeId = node.id;
+                isTreeDragActive = true;
+                if (e.dataTransfer) {
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', node.id);
+                }
+                setTimeout(() => item.classList.add('dragging'), 0);
+            });
+            item.addEventListener('dragover', (e) => {
+                if (!draggedTreeNodeId || draggedTreeNodeId === node.id) return;
+                if (isDescendantNode(node.id, draggedTreeNodeId)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'move';
+                const dropZone = computeTreeDropZone(item, e.clientY, node);
+                applyTreeDropHighlight(item, dropZone);
+            });
+            item.addEventListener('dragleave', (e) => {
+                if (!item.contains(e.relatedTarget)) {
+                    item.classList.remove('drag-over-top', 'drag-over-bottom', 'drag-over-inside');
+                }
+            });
+            item.addEventListener('drop', (e) => {
+                const srcId = draggedTreeNodeId || e.dataTransfer?.getData('text/plain');
+                if (!srcId || srcId === node.id) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const dropZone = computeTreeDropZone(item, e.clientY, node);
+                finishTreeDragSession();
+                moveTreeNodeByDrop(srcId, node.id, dropZone);
+            });
+            item.addEventListener('dragend', () => {
+                finishTreeDragSession();
+            });
+
+            // Touch / Mobile long-press drag & drop support
+            item.addEventListener('touchstart', (e) => {
+                if (e.touches.length !== 1) return;
+                const evtTarget = e.target && e.target.nodeType === 1 ? e.target : e.target?.parentElement;
+                if (evtTarget && evtTarget.closest('.tree-btn, .tree-arrow')) return;
+                const t = e.touches[0];
+                const startX = t.clientX;
+                const startY = t.clientY;
+                const stateObj = {
+                    sourceId: node.id,
+                    startX,
+                    startY,
+                    active: false,
+                    targetId: null,
+                    dropZone: null,
+                    ghostEl: null,
+                    timer: null
+                };
+                stateObj.timer = setTimeout(() => {
+                    if (touchDragState !== stateObj) return;
+                    stateObj.active = true;
+                    draggedTreeNodeId = node.id;
+                    isTreeDragActive = true;
+                    item.classList.add('dragging');
+                    const ghost = document.createElement('div');
+                    ghost.className = 'tree-drag-ghost';
+                    ghost.textContent = node.title || 'Moving note...';
+                    ghost.style.left = `${startX + 12}px`;
+                    ghost.style.top = `${startY - 16}px`;
+                    document.body.appendChild(ghost);
+                    stateObj.ghostEl = ghost;
+                    if (navigator.vibrate) try { navigator.vibrate(25); } catch (err) {}
+                }, 280);
+                touchDragState = stateObj;
+            }, { passive: true });
+            item.addEventListener('touchmove', (e) => {
+                if (!touchDragState || touchDragState.sourceId !== node.id || e.touches.length !== 1) return;
+                const t = e.touches[0];
+                if (!touchDragState.active) {
+                    if (Math.hypot(t.clientX - touchDragState.startX, t.clientY - touchDragState.startY) > 8) {
+                        clearTimeout(touchDragState.timer);
+                        touchDragState = null;
+                    }
+                    return;
+                }
+                e.preventDefault();
+                if (touchDragState.ghostEl) {
+                    touchDragState.ghostEl.style.left = `${t.clientX + 12}px`;
+                    touchDragState.ghostEl.style.top = `${t.clientY - 16}px`;
+                }
+                const hit = document.elementFromPoint(t.clientX, t.clientY);
+                const targetEl = hit ? hit.closest('.tree-node') : null;
+                if (targetEl && targetEl.dataset.id && targetEl.dataset.id !== node.id) {
+                    const targetId = targetEl.dataset.id;
+                    if (!isDescendantNode(targetId, node.id)) {
+                        const targetNode = state.nodes.get(targetId);
+                        const dz = computeTreeDropZone(targetEl, t.clientY, targetNode);
+                        touchDragState.targetId = targetId;
+                        touchDragState.dropZone = dz;
+                        applyTreeDropHighlight(targetEl, dz);
+                        return;
+                    }
+                }
+                if (hit && treeContainer.contains(hit) && !targetEl) {
+                    touchDragState.targetId = null;
+                    touchDragState.dropZone = 'root';
+                    clearTreeDragIndicators();
+                    treeContainer.classList.add('drag-over-root');
+                } else {
+                    touchDragState.targetId = null;
+                    touchDragState.dropZone = null;
+                    clearTreeDragIndicators();
+                }
+            }, { passive: false });
+            item.addEventListener('touchend', () => {
+                if (!touchDragState || touchDragState.sourceId !== node.id) return;
+                const { active, sourceId, targetId, dropZone } = touchDragState;
+                finishTreeDragSession();
+                if (active && dropZone) {
+                    moveTreeNodeByDrop(sourceId, targetId, dropZone);
+                }
+            });
+            item.addEventListener('touchcancel', () => {
+                if (touchDragState && touchDragState.sourceId === node.id) {
+                    finishTreeDragSession();
+                }
+            });
             item.onclick = () => selectNode(node.id);
             item.oncontextmenu = (e) => {
                 e.preventDefault();
@@ -5056,20 +5905,7 @@ function togglePinNode(nodeId) {
     }
 }
 
-function updatePinButtonUI(isPinned) {
-    const btn = document.getElementById('btn-pin-node');
-    const text = document.getElementById('pin-btn-text');
-    if (!btn) return;
-    if (isPinned) {
-        btn.classList.add('btn-pin-active');
-        if (text) text.textContent = 'Pinned';
-        btn.title = 'Unpin this note';
-    } else {
-        btn.classList.remove('btn-pin-active');
-        if (text) text.textContent = 'Pin';
-        btn.title = 'Pin note to top';
-    }
-}
+function updatePinButtonUI() {}
 
 function renameActiveNode() {
     if (state.isReadOnly) return;
@@ -5227,17 +6063,21 @@ function isAllNotesViewActive() {
 function showAllNotesView() {
     hideFloatingToolbars();
     const allNotesView = document.getElementById('all-notes-view');
+    const trashView = document.getElementById('trash-view');
     const noteView = document.getElementById('note-view');
     const noNoteSelected = document.getElementById('no-note-selected');
     const navAllNotes = document.getElementById('nav-all-notes');
+    const navTrash = document.getElementById('nav-trash');
 
     if (!allNotesView) return;
 
     allNotesView.style.display = 'flex';
+    if (trashView) trashView.style.display = 'none';
     if (noteView) noteView.style.display = 'none';
     if (noNoteSelected) noNoteSelected.style.display = 'none';
 
     if (navAllNotes) navAllNotes.classList.add('active');
+    if (navTrash) navTrash.classList.remove('active');
 
     // Deselect active tree node styling in sidebar
     document.querySelectorAll('.tree-node.active').forEach(el => el.classList.remove('active'));
@@ -5637,8 +6477,12 @@ function selectNode(id) {
 
     const allNotesView = document.getElementById('all-notes-view');
     if (allNotesView) allNotesView.style.display = 'none';
+    const trashView = document.getElementById('trash-view');
+    if (trashView) trashView.style.display = 'none';
     const navAllNotes = document.getElementById('nav-all-notes');
     if (navAllNotes) navAllNotes.classList.remove('active');
+    const navTrash = document.getElementById('nav-trash');
+    if (navTrash) navTrash.classList.remove('active');
 
     // Flush previous active node immediately before switching
     if (state.activeNodeId && state.activeNodeId !== id && !state.isReadOnly) {
@@ -6189,6 +7033,7 @@ async function createNewRootNode(type = 'note') {
 
     scheduleDriveAutoBackup();
     scheduleManifestUploadToDrive();
+    scheduleGitHubAutoSync();
     noteTitleInput.focus();
     noteTitleInput.select();
 }
@@ -6247,6 +7092,7 @@ async function createSubNode(parentId, type = 'note') {
 
     scheduleDriveAutoBackup();
     scheduleManifestUploadToDrive();
+    scheduleGitHubAutoSync();
     noteTitleInput.focus();
     noteTitleInput.select();
 }
@@ -6299,6 +7145,426 @@ async function duplicateCurrentNode() {
     scheduleManifestUploadToDrive();
 }
 
+// ==========================================================================
+// LOCAL BROWSER TRASH ENGINE (30-Day Retention, Restore, Permanent Delete)
+// ==========================================================================
+const TRASH_STORAGE_KEY = 'cybernote_trash_items';
+const TRASH_RETENTION_DAYS = 30;
+const TRASH_RETENTION_MS = TRASH_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+const TRASH_MAX_BYTES = 5 * 1024 * 1024; // 5MB local Trash limit
+let trashItemsCache = null;
+
+function getUtf8ByteSize(str) {
+    try {
+        return new Blob([str]).size;
+    } catch (e) {
+        return (str || '').length * 2;
+    }
+}
+
+function readTrashFromLocalStorage() {
+    try {
+        const raw = localStorage.getItem(TRASH_STORAGE_KEY);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) return parsed;
+        }
+    } catch (e) {}
+    return [];
+}
+
+function filterValidTrashItems(items) {
+    const now = Date.now();
+    return (Array.isArray(items) ? items : [])
+        .filter(item => item && item.node && item.node.id && (now - (item.deletedAt || 0)) < TRASH_RETENTION_MS)
+        .sort((a, b) => (b.deletedAt || 0) - (a.deletedAt || 0));
+}
+
+async function initTrashStore() {
+    const lsItems = readTrashFromLocalStorage();
+    let idbItems = [];
+    if (typeof idbGetMetadata === 'function') {
+        const stored = await idbGetMetadata(TRASH_STORAGE_KEY);
+        if (Array.isArray(stored)) idbItems = stored;
+    }
+    const mergedMap = new Map();
+    for (const item of [...idbItems, ...lsItems]) {
+        if (!item || !item.node || !item.node.id) continue;
+        const prev = mergedMap.get(item.id || item.node.id);
+        if (!prev || (item.deletedAt || 0) > (prev.deletedAt || 0)) {
+            mergedMap.set(item.id || item.node.id, item);
+        }
+    }
+    const valid = filterValidTrashItems(Array.from(mergedMap.values()));
+    trashItemsCache = valid;
+    if (typeof idbPutMetadata === 'function') {
+        idbPutMetadata(TRASH_STORAGE_KEY, valid);
+    }
+    updateTrashCountBadge(valid.length);
+    return valid;
+}
+
+function getTrashItems() {
+    if (trashItemsCache === null) {
+        trashItemsCache = filterValidTrashItems(readTrashFromLocalStorage());
+    } else {
+        const valid = filterValidTrashItems(trashItemsCache);
+        if (valid.length !== trashItemsCache.length) {
+            trashItemsCache = valid;
+            if (typeof idbPutMetadata === 'function') idbPutMetadata(TRASH_STORAGE_KEY, valid);
+            safeLocalStorageSet(TRASH_STORAGE_KEY, JSON.stringify(valid));
+        }
+    }
+    return trashItemsCache;
+}
+
+function saveTrashItems(items) {
+    const trimmed = filterValidTrashItems(items);
+    let evictedCount = 0;
+
+    // Enforce 5MB cap by evicting oldest items first
+    while (trimmed.length > 0 && getUtf8ByteSize(JSON.stringify(trimmed)) > TRASH_MAX_BYTES) {
+        trimmed.pop();
+        evictedCount++;
+    }
+
+    trashItemsCache = trimmed;
+    if (typeof idbPutMetadata === 'function') {
+        idbPutMetadata(TRASH_STORAGE_KEY, trimmed);
+    }
+
+    // Best-effort mirror to localStorage without ever dropping items from IndexedDB/cache
+    const serialized = JSON.stringify(trimmed);
+    if (!safeLocalStorageSet(TRASH_STORAGE_KEY, serialized)) {
+        try {
+            // Drop redundant uncompressed local_raw_nodes (notes live in IndexedDB + gzip local_db)
+            localStorage.removeItem('cybernote_local_raw_nodes');
+            safeLocalStorageSet(TRASH_STORAGE_KEY, serialized);
+        } catch (e) {}
+    }
+
+    updateTrashCountBadge(trimmed.length);
+    return evictedCount;
+}
+
+function purgeExpiredTrashItems() {
+    const items = getTrashItems();
+    updateTrashCountBadge(items.length);
+    return items;
+}
+
+function updateTrashCountBadge(count = null) {
+    const badge = document.getElementById('sidebar-trash-count');
+    if (!badge) return;
+    const total = count !== null ? count : getTrashItems().length;
+    badge.textContent = total;
+}
+
+function getNodePathLabelForTrash(node) {
+    const parts = [];
+    let cur = node?.parent_id ? state.nodes.get(node.parent_id) : null;
+    const seen = new Set();
+    while (cur && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        parts.unshift(cur.title || 'Untitled');
+        cur = cur.parent_id ? state.nodes.get(cur.parent_id) : null;
+    }
+    return parts.length > 0 ? parts.join(' > ') : 'Root';
+}
+
+function buildTrashEntries(nodesList) {
+    const now = Date.now();
+    return nodesList.map(n => ({
+        id: n.id,
+        node: JSON.parse(JSON.stringify(n)),
+        deletedAt: now,
+        parentPath: getNodePathLabelForTrash(n)
+    }));
+}
+
+function moveNodesToTrash(nodesList, prebuiltEntries = null) {
+    if (!Array.isArray(nodesList) || nodesList.length === 0) return 0;
+    const incomingIds = new Set(nodesList.map(n => n.id));
+    const existing = getTrashItems().filter(item => !incomingIds.has(item.id));
+    const newEntries = prebuiltEntries || buildTrashEntries(nodesList);
+    return saveTrashItems([...newEntries, ...existing]);
+}
+
+function isTrashViewActive() {
+    const tv = document.getElementById('trash-view');
+    return tv && tv.style.display !== 'none';
+}
+
+function showTrashView() {
+    hideFloatingToolbars();
+    const trashView = document.getElementById('trash-view');
+    const allNotesView = document.getElementById('all-notes-view');
+    const noteView = document.getElementById('note-view');
+    const noNoteSelected = document.getElementById('no-note-selected');
+    const navAllNotes = document.getElementById('nav-all-notes');
+    const navTrash = document.getElementById('nav-trash');
+
+    if (!trashView) return;
+
+    trashView.style.display = 'flex';
+    if (allNotesView) allNotesView.style.display = 'none';
+    if (noteView) noteView.style.display = 'none';
+    if (noNoteSelected) noNoteSelected.style.display = 'none';
+
+    if (navAllNotes) navAllNotes.classList.remove('active');
+    if (navTrash) navTrash.classList.add('active');
+    document.querySelectorAll('.tree-node.active').forEach(el => el.classList.remove('active'));
+
+    state.activeNodeId = null;
+    localStorage.setItem('cybernote_active', '__trash__');
+
+    if (footerPath) footerPath.textContent = 'View: Local Trash (30-Day Retention)';
+    if (window.innerWidth <= 768) {
+        document.getElementById('sidebar')?.classList.remove('open');
+        document.getElementById('mobile-sidebar-backdrop')?.classList.remove('open');
+    }
+
+    renderTrashView();
+}
+window.showTrashView = showTrashView;
+
+function renderTrashView() {
+    const listEl = document.getElementById('trash-items-list');
+    const emptyEl = document.getElementById('trash-empty-state');
+    const subtitleEl = document.getElementById('trash-stats-subtitle');
+    const restoreAllBtn = document.getElementById('btn-trash-restore-all');
+    const clearAllBtn = document.getElementById('btn-trash-clear-all');
+    const searchInput = document.getElementById('trash-search-input');
+
+    if (!listEl || !emptyEl) return;
+
+    const allItems = getTrashItems();
+    const query = (searchInput?.value || '').trim().toLowerCase();
+    const items = query
+        ? allItems.filter(it =>
+            (it.node?.title || '').toLowerCase().includes(query) ||
+            (it.parentPath || '').toLowerCase().includes(query))
+        : allItems;
+
+    if (subtitleEl) {
+        subtitleEl.textContent = `${allItems.length} item(s) in local Trash • Auto-deletes after 30 days • Deleted from Google Drive`;
+    }
+    if (footerStats && isTrashViewActive()) {
+        footerStats.textContent = `${allItems.length} trash item(s)`;
+    }
+    if (restoreAllBtn) restoreAllBtn.disabled = allItems.length === 0;
+    if (clearAllBtn) clearAllBtn.disabled = allItems.length === 0;
+
+    listEl.innerHTML = '';
+    if (items.length === 0) {
+        listEl.style.display = 'none';
+        emptyEl.style.display = 'flex';
+        return;
+    }
+
+    listEl.style.display = 'grid';
+    emptyEl.style.display = 'none';
+    const now = Date.now();
+
+    for (const item of items) {
+        const node = item.node;
+        const card = document.createElement('div');
+        card.className = 'keep-card trash-card';
+
+        const header = document.createElement('div');
+        header.className = 'keep-card-header';
+
+        const titleGroup = document.createElement('div');
+        titleGroup.className = 'keep-card-title-group';
+
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'keep-card-icon';
+        const isFolderNode = node.is_folder || node.icon === 'folder';
+        iconSpan.innerHTML = getNodeIconSvg(node.icon, node.color, isFolderNode, false, 16);
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'keep-card-title';
+        titleSpan.textContent = node.title || 'Untitled Note';
+        if (node.color) titleSpan.style.color = node.color;
+
+        titleGroup.appendChild(iconSpan);
+        titleGroup.appendChild(titleSpan);
+
+        const elapsedMs = Math.max(0, now - (item.deletedAt || now));
+        const daysLeft = Math.max(0, Math.ceil((TRASH_RETENTION_MS - elapsedMs) / (24 * 60 * 60 * 1000)));
+        const daysBadge = document.createElement('span');
+        daysBadge.className = `trash-days-badge ${daysLeft <= 3 ? 'expiring-soon' : ''}`;
+        daysBadge.textContent = daysLeft === 0 ? 'Expires today' : `${daysLeft}d left`;
+        daysBadge.title = `Auto-deletes ${daysLeft} day(s) from now`;
+
+        header.appendChild(titleGroup);
+        header.appendChild(daysBadge);
+        card.appendChild(header);
+
+        const pathEl = document.createElement('div');
+        pathEl.className = 'keep-card-path';
+        pathEl.textContent = `From: ${item.parentPath || 'Root'}${isFolderNode ? ' • Folder' : ''}`;
+        card.appendChild(pathEl);
+
+        const previewEl = document.createElement('div');
+        previewEl.className = 'keep-card-content';
+        if (node.password_hash) {
+            previewEl.textContent = '🔒 Password-protected note content hidden.';
+        } else {
+            const tmp = document.createElement('div');
+            tmp.innerHTML = node.content || '';
+            const plain = (tmp.textContent || tmp.innerText || '').trim();
+            previewEl.textContent = plain || '(Empty note)';
+        }
+        card.appendChild(previewEl);
+
+        const footer = document.createElement('div');
+        footer.className = 'keep-card-footer';
+
+        const delDate = document.createElement('span');
+        delDate.textContent = `Deleted ${new Date(item.deletedAt || now).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`;
+
+        const actions = document.createElement('div');
+        actions.className = 'trash-card-actions';
+
+        const restoreBtn = document.createElement('button');
+        restoreBtn.type = 'button';
+        restoreBtn.className = 'btn btn-primary trash-btn-sm';
+        restoreBtn.textContent = 'Restore';
+        restoreBtn.onclick = () => restoreFromTrash(item.id);
+
+        const permDelBtn = document.createElement('button');
+        permDelBtn.type = 'button';
+        permDelBtn.className = 'btn btn-danger trash-btn-sm';
+        permDelBtn.textContent = 'Delete';
+        permDelBtn.title = 'Permanently delete';
+        permDelBtn.onclick = () => permanentlyDeleteFromTrash(item.id);
+
+        actions.appendChild(restoreBtn);
+        actions.appendChild(permDelBtn);
+
+        footer.appendChild(delDate);
+        footer.appendChild(actions);
+        card.appendChild(footer);
+
+        listEl.appendChild(card);
+    }
+}
+
+async function restoreTrashItemsBatch(itemsToRestore) {
+    if (!itemsToRestore || itemsToRestore.length === 0) return 0;
+    const restoringIds = new Set(itemsToRestore.map(it => it.id));
+    const remaining = getTrashItems().filter(it => !restoringIds.has(it.id));
+    saveTrashItems(remaining);
+
+    // Sort parents before children so parent_id checks work cleanly
+    const ordered = [...itemsToRestore].sort((a, b) => (a.deletedAt || 0) - (b.deletedAt || 0));
+    let restoredCount = 0;
+
+    for (const item of ordered) {
+        const node = JSON.parse(JSON.stringify(item.node));
+        if (!node || !node.id) continue;
+
+        unmarkNodeDeleted(node.id);
+        if (node.parent_id && !state.nodes.has(node.parent_id) && !restoringIds.has(node.parent_id)) {
+            node.parent_id = null;
+        }
+        node.updated_at = Date.now();
+        node._contentLoaded = true;
+        state.nodes.set(node.id, node);
+        restoredCount++;
+
+        if (state.isServerMode) {
+            try {
+                await fetch(`${API_BASE}/api/nodes`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(node)
+                });
+            } catch (err) {
+                console.warn('Server restore warning:', err);
+            }
+        }
+
+        if (isUserSignedIn()) {
+            uploadSingleNodeToDrive(node.id, true).catch(() => {});
+        }
+    }
+
+    if (state.nodes.size > 1 && state.nodes.has('welcome-root') && !restoringIds.has('welcome-root')) {
+        // Keep user's notes cleanly
+    }
+
+    saveLocalNodesBackup();
+    renderTree();
+    if (isTrashViewActive()) renderTrashView();
+    if (isAllNotesViewActive()) renderAllNotesView();
+    scheduleManifestUploadToDrive();
+    return restoredCount;
+}
+
+async function restoreFromTrash(itemId) {
+    const allItems = getTrashItems();
+    const target = allItems.find(it => it.id === itemId);
+    if (!target) return;
+
+    // Also include any trashed descendants if restoring a folder/parent
+    const batchIds = new Set([itemId]);
+    let added = true;
+    while (added) {
+        added = false;
+        for (const it of allItems) {
+            if (!batchIds.has(it.id) && it.node?.parent_id && batchIds.has(it.node.parent_id)) {
+                batchIds.add(it.id);
+                added = true;
+            }
+        }
+    }
+
+    const batch = allItems.filter(it => batchIds.has(it.id));
+    const count = await restoreTrashItemsBatch(batch);
+    if (count > 0) {
+        showToast(`✓ Restored ${count} item(s) from Trash`, 'success');
+    }
+}
+window.restoreFromTrash = restoreFromTrash;
+
+async function restoreAllFromTrash() {
+    const allItems = getTrashItems();
+    if (allItems.length === 0) return;
+    if (!confirm(`Restore all ${allItems.length} item(s) from Trash?`)) return;
+    const count = await restoreTrashItemsBatch(allItems);
+    if (count > 0) {
+        showToast(`✓ Restored all ${count} item(s) from Trash`, 'success');
+    }
+}
+window.restoreAllFromTrash = restoreAllFromTrash;
+
+function permanentlyDeleteFromTrash(itemId) {
+    const allItems = getTrashItems();
+    const target = allItems.find(it => it.id === itemId);
+    if (!target) return;
+    const title = target.node?.title || 'Untitled Note';
+    if (!confirm(`Permanently delete "${title}" from Trash? This cannot be undone.`)) return;
+
+    const remaining = allItems.filter(it => it.id !== itemId);
+    saveTrashItems(remaining);
+    renderTrashView();
+    showToast('Permanently deleted from Trash.', 'info');
+}
+window.permanentlyDeleteFromTrash = permanentlyDeleteFromTrash;
+
+function clearAllTrash() {
+    const allItems = getTrashItems();
+    if (allItems.length === 0) return;
+    if (!confirm(`Permanently delete all ${allItems.length} item(s) in Trash? This cannot be undone.`)) return;
+
+    saveTrashItems([]);
+    renderTrashView();
+    showToast('Trash cleared.', 'info');
+}
+window.clearAllTrash = clearAllTrash;
+
 async function deleteNode(id) {
     const targetNode = state.nodes.get(id);
     if (targetNode && targetNode.is_readonly) {
@@ -6310,16 +7576,61 @@ async function deleteNode(id) {
         return;
     }
 
-    if (!confirm('Are you sure you want to delete this note and its sub-nodes?')) return;
+    // Collect branch to calculate size and prepare Trash entries
+    const deletedBranchNodes = [];
+    function collectBranchForTrash(nodeId) {
+        const n = state.nodes.get(nodeId);
+        if (!n) return;
+        deletedBranchNodes.push(n);
+        for (const [k, child] of state.nodes.entries()) {
+            if (child.parent_id === nodeId) collectBranchForTrash(k);
+        }
+    }
+    collectBranchForTrash(id);
+
+    // Ensure full note content is loaded before archiving to Trash in lazy server mode
+    if (state.isServerMode) {
+        for (const bn of deletedBranchNodes) {
+            if (!bn._contentLoaded && !bn.content) {
+                try {
+                    const nRes = await fetch(`${API_BASE}/api/nodes/${encodeURIComponent(bn.id)}`);
+                    if (nRes.ok) {
+                        const fullNode = await nRes.json();
+                        if (fullNode && fullNode.content !== undefined) bn.content = fullNode.content;
+                    }
+                } catch (e) {}
+            }
+        }
+    }
+
+    const trashEntries = buildTrashEntries(deletedBranchNodes);
+    const incomingBytes = getUtf8ByteSize(JSON.stringify(trashEntries));
+    const exceedsTrashLimit = incomingBytes > TRASH_MAX_BYTES;
+    let evictedCount = 0;
+
+    if (exceedsTrashLimit) {
+        if (!confirm('This note (or folder) is larger than 5MB and cannot fit in local Trash.\n\nDo you want to PERMANENTLY delete it instead? (Also deletes from Google Drive)')) {
+            return;
+        }
+    } else {
+        if (!confirm('Move this note (and any sub-nodes) to local Trash?\n\n• Cloud copy on Google Drive will be deleted.\n• Local Trash items auto-delete after 30 days (5MB max).')) {
+            return;
+        }
+        if (deletedBranchNodes.length > 0) {
+            evictedCount = moveNodesToTrash(deletedBranchNodes, trashEntries);
+        }
+    }
 
     const branchIds = [];
     if (state.isServerMode) {
         try {
             await fetch(`${API_BASE}/api/nodes/${id}`, { method: 'DELETE' });
-            markNodeDeleted(id);
-            branchIds.push(id);
-            state.nodes.delete(id);
-            if (state.activeNodeId === id) selectNode(null);
+            for (const bn of deletedBranchNodes) {
+                markNodeDeleted(bn.id);
+                branchIds.push(bn.id);
+                state.nodes.delete(bn.id);
+            }
+            if (branchIds.includes(state.activeNodeId)) selectNode(null);
             renderTree();
         } catch (err) {
             console.error('Failed to delete node:', err);
@@ -6335,11 +7646,20 @@ async function deleteNode(id) {
         }
         removeBranch(id);
         saveLocalNodesBackup();
-        if (state.activeNodeId === id) selectNode(null);
+        if (branchIds.includes(state.activeNodeId)) selectNode(null);
         renderTree();
     }
     if (isAllNotesViewActive()) renderAllNotesView();
+    if (isTrashViewActive()) renderTrashView();
     scheduleManifestUploadToDrive();
+    scheduleGitHubAutoSync();
+    if (exceedsTrashLimit) {
+        showToast('Permanently deleted (exceeded 5MB local Trash limit).', 'info');
+    } else if (evictedCount > 0) {
+        showToast(`Moved to local Trash (${evictedCount} oldest trash item(s) removed to stay within 5MB).`, 'info');
+    } else {
+        showToast('Moved to local Trash (auto-deletes in 30 days)', 'info');
+    }
 
     // Directly delete note files from Google Drive
     if (state.googleAccessToken && branchIds.length > 0) {
@@ -6370,6 +7690,7 @@ async function deleteNode(id) {
         })();
     }
 }
+window.deleteNode = deleteNode;
 
 // --- Node Position Reordering ---
 function moveActiveNode(direction) {
@@ -6400,6 +7721,7 @@ function moveActiveNode(direction) {
     saveLocalNodesBackup();
     renderTree();
     scheduleManifestUploadToDrive();
+    scheduleGitHubAutoSync();
 }
 
 // Helper functions to safely hide overlays & floating toolbars without ReferenceError
@@ -6470,13 +7792,6 @@ function applyReadOnlyState(isReadOnly) {
         if (selectionBubble) selectionBubble.style.display = 'none';
         const slashMenu = document.getElementById('slash-menu');
         if (slashMenu) slashMenu.style.display = 'none';
-    }
-
-    // 3. Read-Only Badge UI next to Title
-    const badge = document.getElementById('readonly-badge');
-    if (badge) {
-        badge.style.display = isReadOnly ? 'inline-flex' : 'none';
-        badge.title = isReadOnly ? 'Note is locked (Read-Only). Click to unlock and edit.' : '';
     }
 
     // 4. Editor Canvas and Nested Editable Elements
@@ -7676,10 +8991,122 @@ function applyTextColorQuick(color) {
 window.applyTextColorQuick = applyTextColorQuick;
 
 // --- WYSIWYG Formatting Actions ---
+function ensureEditorSelection() {
+    const sel = window.getSelection();
+    if (sel && sel.rangeCount > 0) {
+        const currentRange = sel.getRangeAt(0);
+        if (noteEditor.contains(currentRange.commonAncestorContainer)) {
+            return currentRange;
+        }
+    }
+    if (restoreSelection()) {
+        const restoredSel = window.getSelection();
+        if (restoredSel && restoredSel.rangeCount > 0) {
+            const restoredRange = restoredSel.getRangeAt(0);
+            if (noteEditor.contains(restoredRange.commonAncestorContainer)) {
+                return restoredRange;
+            }
+        }
+    }
+    const range = document.createRange();
+    range.selectNodeContents(noteEditor);
+    range.collapse(false);
+    if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+    }
+    return range;
+}
+
+function applyCollapsedColorSpan(range, command, color) {
+    const styleProp = command === 'hiliteColor' ? 'backgroundColor' : 'color';
+    const container = range.startContainer;
+    const containerEl = container.nodeType === Node.TEXT_NODE ? container.parentElement : container;
+    const existingSpan = containerEl?.closest('span[data-color-typing="true"]');
+
+    let targetTextNode = null;
+    if (existingSpan && noteEditor.contains(existingSpan) && (existingSpan.textContent || '').replace(/\u200B/g, '') === '') {
+        existingSpan.style[styleProp] = color;
+        if (existingSpan.firstChild && existingSpan.firstChild.nodeType === Node.TEXT_NODE) {
+            targetTextNode = existingSpan.firstChild;
+        } else {
+            targetTextNode = document.createTextNode('\u200B');
+            existingSpan.textContent = '';
+            existingSpan.appendChild(targetTextNode);
+        }
+    } else {
+        const span = document.createElement('span');
+        span.setAttribute('data-color-typing', 'true');
+        span.style[styleProp] = color;
+        targetTextNode = document.createTextNode('\u200B');
+        span.appendChild(targetTextNode);
+        range.insertNode(span);
+    }
+
+    const sel = window.getSelection();
+    if (sel && targetTextNode) {
+        const newRange = document.createRange();
+        newRange.setStart(targetTextNode, targetTextNode.nodeValue.length);
+        newRange.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(newRange);
+    }
+    saveSelection();
+}
+
+function cleanupColorTypingSpans() {
+    if (!noteEditor) return;
+    const typingSpans = noteEditor.querySelectorAll('span[data-color-typing="true"]');
+    if (!typingSpans.length) return;
+
+    const sel = window.getSelection();
+    const isCollapsed = sel && sel.rangeCount > 0 && sel.isCollapsed;
+    const anchorNode = isCollapsed ? sel.anchorNode : null;
+    const anchorOffset = isCollapsed ? sel.anchorOffset : 0;
+
+    typingSpans.forEach((span) => {
+        const rawText = span.textContent || '';
+        const cleanText = rawText.replace(/\u200B/g, '');
+        if (cleanText.length === 0) return;
+
+        const walker = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+        let textNode;
+        while ((textNode = walker.nextNode())) {
+            const val = textNode.nodeValue || '';
+            if (!val.includes('\u200B')) continue;
+
+            if (textNode === anchorNode) {
+                const beforeCursor = val.slice(0, anchorOffset);
+                const removedBefore = (beforeCursor.match(/\u200B/g) || []).length;
+                textNode.nodeValue = val.replace(/\u200B/g, '');
+                const newOffset = Math.max(0, Math.min(textNode.nodeValue.length, anchorOffset - removedBefore));
+                const newRange = document.createRange();
+                newRange.setStart(textNode, newOffset);
+                newRange.collapse(true);
+                sel.removeAllRanges();
+                sel.addRange(newRange);
+            } else {
+                textNode.nodeValue = val.replace(/\u200B/g, '');
+            }
+        }
+        span.removeAttribute('data-color-typing');
+    });
+}
+
 function execFormat(command, value = null) {
     if (state.isReadOnly) return;
-    noteEditor.focus();
-    document.execCommand(command, false, value);
+    const hadEditorFocus = document.activeElement === noteEditor || noteEditor.contains(document.activeElement);
+    if (!hadEditorFocus) {
+        noteEditor.focus({ preventScroll: true });
+        restoreSelection();
+    }
+    const range = ensureEditorSelection();
+    if ((command === 'foreColor' || command === 'hiliteColor') && value && range && range.collapsed) {
+        applyCollapsedColorSpan(range, command, value);
+    } else {
+        document.execCommand(command, false, value);
+        saveSelection();
+    }
     handleEditorInput();
     pushHistorySnapshot(true);
 }
@@ -10498,14 +11925,143 @@ function closeGitHubModal() {
     document.getElementById('github-modal').style.display = 'none';
 }
 
-async function connectAndSyncGitHub() {
+let isGitHubSyncInProgress = false;
+let isRestoringFromGitHub = false;
+let githubAutoSyncTimer = null;
+let footerUploadHideTimer = null;
+
+function formatBytesCompact(bytes) {
+    if (!bytes || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatEtaCompact(seconds) {
+    if (!isFinite(seconds) || seconds < 0) return '--s';
+    if (seconds < 60) return `${Math.max(1, Math.round(seconds))}s`;
+    const m = Math.floor(seconds / 60);
+    const s = Math.round(seconds % 60);
+    return `${m}m ${s}s`;
+}
+
+function updateFooterUploadProgress({ active, reason = '', percent = 0, loadedBytes = 0, totalBytes = 0, speedBps = 0, etaSeconds = 0, autoHideMs = 0 }) {
+    const wrap = document.getElementById('footer-upload-progress');
+    const reasonEl = document.getElementById('footer-upload-reason');
+    const fillEl = document.getElementById('footer-upload-bar-fill');
+    const statsEl = document.getElementById('footer-upload-stats');
+    const syncDetailEl = document.getElementById('footer-sync-detail');
+    if (!wrap) return;
+
+    if (footerUploadHideTimer) {
+        clearTimeout(footerUploadHideTimer);
+        footerUploadHideTimer = null;
+    }
+
+    if (!active) {
+        wrap.style.display = 'none';
+        if (syncDetailEl) syncDetailEl.style.display = '';
+        return;
+    }
+
+    if (syncDetailEl) syncDetailEl.style.display = 'none';
+    wrap.style.display = 'inline-flex';
+    const clampedPct = Math.max(0, Math.min(100, Math.round(percent)));
+    if (reasonEl) reasonEl.textContent = reason || 'Background Upload';
+    if (fillEl) fillEl.style.width = `${clampedPct}%`;
+    if (statsEl) {
+        const parts = [`${clampedPct}%`];
+        if (totalBytes > 0) parts.push(`${formatBytesCompact(loadedBytes)} / ${formatBytesCompact(totalBytes)}`);
+        if (speedBps > 0) parts.push(`${formatBytesCompact(speedBps)}/s`);
+        if (etaSeconds > 0 && clampedPct < 100) parts.push(`~${formatEtaCompact(etaSeconds)} left`);
+        statsEl.textContent = parts.join(' • ');
+    }
+
+    if (autoHideMs > 0) {
+        footerUploadHideTimer = setTimeout(() => {
+            wrap.style.display = 'none';
+            if (syncDetailEl) syncDetailEl.style.display = '';
+        }, autoHideMs);
+    }
+}
+
+function xhrPutJsonWithProgress(url, headers, bodyObj, onProgress) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        const bodyStr = JSON.stringify(bodyObj);
+        const startTime = Date.now();
+        xhr.open('PUT', url, true);
+        Object.entries(headers || {}).forEach(([k, v]) => xhr.setRequestHeader(k, v));
+
+        xhr.upload.onprogress = (e) => {
+            if (!onProgress) return;
+            const total = e.lengthComputable ? e.total : bodyStr.length;
+            const loaded = e.loaded || 0;
+            const elapsedSec = Math.max(0.1, (Date.now() - startTime) / 1000);
+            const speedBps = loaded / elapsedSec;
+            const remainingBytes = Math.max(0, total - loaded);
+            const etaSeconds = speedBps > 0 ? remainingBytes / speedBps : 0;
+            const percent = total > 0 ? (loaded / total) * 100 : 0;
+            onProgress({ loaded, total, percent, speedBps, etaSeconds });
+        };
+
+        xhr.onload = () => {
+            let json = null;
+            try { json = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+            resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, json });
+        };
+        xhr.onerror = () => reject(new Error('Network error during GitHub upload'));
+        xhr.send(bodyStr);
+    });
+}
+
+function handleGitHubAuthOrApiError(status, message, statusDiv, silent) {
+    const isAuthErr = status === 401 || (status === 403 && /bad credentials|expired|token|authentication/i.test(message || ''));
+    if (isAuthErr) {
+        state.githubTokenExpired = true;
+        const expMsg = 'GitHub Token expired or invalid (401). Please update your Personal Access Token in Settings → GitHub Sync.';
+        if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--danger);">${escapeHtml(expMsg)}</span>`;
+        const tabStatus = document.getElementById('gh-tab-status');
+        if (tabStatus) tabStatus.innerHTML = `<span style="color:var(--danger);">${escapeHtml(expMsg)}</span>`;
+        setSyncStatus('error', 'GitHub Token Expired');
+        showToast(expMsg, true);
+        return true;
+    }
+    if (!silent) {
+        const errText = message || `GitHub returned status ${status}`;
+        if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--danger);">Error: ${escapeHtml(errText)}</span>`;
+        showToast(`GitHub Sync Error: ${errText}`, true);
+    }
+    return false;
+}
+
+function decodeGitHubBase64Utf8(b64) {
+    const clean = (b64 || '').replace(/\s+/g, '');
+    return decodeURIComponent(escape(atob(clean)));
+}
+
+function encodeGitHubBase64Utf8(str) {
+    return btoa(unescape(encodeURIComponent(str)));
+}
+
+function scheduleGitHubAutoSync() {
+    if (isRestoringFromGitHub || isGitHubSyncInProgress || state.githubTokenExpired || !navigator.onLine) return;
+    const gh = getStoredGitHubConfig();
+    if (!gh.username || !gh.repo || !gh.token) return;
+    if (githubAutoSyncTimer) clearTimeout(githubAutoSyncTimer);
+    githubAutoSyncTimer = setTimeout(() => {
+        connectAndSyncGitHub({ silent: true }).catch(() => {});
+    }, 10000);
+}
+
+function getGitHubCredentialsFromInputs() {
+    const stored = getStoredGitHubConfig();
     const settingsRepoRaw = document.getElementById('gh-repo-settings')?.value.trim() || '';
     const settingsToken = document.getElementById('gh-token-settings')?.value.trim() || '';
-    const settingsBranch = document.getElementById('gh-branch-settings')?.value.trim() || state.githubBranch || 'main';
+    const branch = document.getElementById('gh-branch-settings')?.value.trim() || state.githubBranch || stored.branch || 'main';
 
-    let username = document.getElementById('gh-username')?.value.trim() || '';
-    let repo = document.getElementById('gh-repo')?.value.trim() || '';
-    let token = settingsToken || document.getElementById('gh-token')?.value.trim() || state.githubToken || '';
+    let username = document.getElementById('gh-username')?.value.trim() || stored.username || '';
+    let repo = document.getElementById('gh-repo')?.value.trim() || stored.repo || '';
+    const token = settingsToken || document.getElementById('gh-token')?.value.trim() || state.githubToken || stored.token || '';
 
     if (settingsRepoRaw) {
         if (settingsRepoRaw.includes('/')) {
@@ -10517,93 +12073,813 @@ async function connectAndSyncGitHub() {
         }
     }
 
+    return { username, repo, token, branch };
+}
+
+async function connectAndSyncGitHub(options = {}) {
+    const silent = Boolean(options && options.silent);
+    if (isGitHubSyncInProgress) return;
+    if (!silent) state.githubTokenExpired = false;
+    if (silent && state.githubTokenExpired) return;
+
+    const { username, repo, token, branch: settingsBranch } = getGitHubCredentialsFromInputs();
     const statusDiv = document.getElementById('gh-sync-status');
+    const tabStatus = document.getElementById('gh-tab-status');
+    const setBothStatus = (html) => {
+        if (statusDiv) statusDiv.innerHTML = html;
+        if (tabStatus) tabStatus.innerHTML = html;
+    };
 
     if (!username || !repo || !token) {
-        if (statusDiv) statusDiv.innerHTML = '<span style="color:var(--danger);">Please enter username/repo (e.g. user/repo) and Personal Access Token.</span>';
-        showToast('Please enter GitHub repository (owner/repo) and Personal Access Token.', 'warning');
+        if (!silent) {
+            setBothStatus('<span style="color:var(--danger);">Please enter username/repo (e.g. user/repo) and Personal Access Token.</span>');
+            showToast('Please enter GitHub repository (owner/repo) and Personal Access Token.', 'warning');
+        }
         return;
     }
 
-    safeLocalStorageSet('cybernote_gh_config', JSON.stringify({ username, repo, token, branch: settingsBranch }));
-    if (statusDiv) statusDiv.innerHTML = 'Connecting to GitHub API...';
-    showToast('Syncing notes to GitHub...', 'info');
+    isGitHubSyncInProgress = true;
+    saveLocalGitHubConfig({ username, repo, token, branch: settingsBranch });
+    if (isUserSignedIn()) {
+        syncThemePreferencesToDrive(true).catch(err => {
+            console.warn('[CyberNote] Failed to sync GitHub config to Drive:', err);
+        });
+    }
+    if (!silent) {
+        setBothStatus('Connecting to GitHub API...');
+        showToast('Syncing notes to GitHub...', 'info');
+    }
+
+    const ghHeaders = {
+        'Authorization': `token ${token}`,
+        'Accept': 'application/vnd.github.v3+json'
+    };
 
     try {
         const testRes = await fetch(`https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}`, {
-            headers: {
-                'Authorization': `token ${token}`,
-                'Accept': 'application/vnd.github.v3+json'
-            }
+            headers: ghHeaders
         });
 
         if (!testRes.ok) {
-            throw new Error(`GitHub returned status ${testRes.status}`);
+            const errBody = await testRes.json().catch(() => ({}));
+            handleGitHubAuthOrApiError(testRes.status, errBody.message || `GitHub returned status ${testRes.status}`, statusDiv, silent);
+            return;
         }
 
-        if (statusDiv) statusDiv.innerHTML = 'Backing up notes to repository...';
+        // Check existing data/notes.json on GitHub before pushing (prevents empty-session overwrite & merges remote updates!)
+        let sha = null;
+        let remoteFileData = null;
+        const checkFile = await fetch(
+            `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/notes.json?ref=${encodeURIComponent(settingsBranch)}`,
+            { headers: ghHeaders }
+        );
+        if (checkFile.status === 401) {
+            const errBody = await checkFile.json().catch(() => ({}));
+            handleGitHubAuthOrApiError(401, errBody.message, statusDiv, silent);
+            return;
+        }
+        if (checkFile.ok) {
+            remoteFileData = await checkFile.json();
+            sha = remoteFileData.sha;
+        }
+
+        const isLocalEmpty = state.nodes.size === 0 || (state.nodes.size === 1 && state.nodes.has('welcome-root'));
+        const lastKnownSha = localStorage.getItem('cybernote_gh_last_sha');
+
+        // Auto-restore instead of overwriting when local session is empty/fresh (just like Google Drive!)
+        if (remoteFileData && isLocalEmpty) {
+            isGitHubSyncInProgress = false;
+            await downloadFromGitHub({ silent });
+            return;
+        }
+
+        // If GitHub has a newer commit than our last sync, merge remote notes before pushing
+        if (remoteFileData && sha && lastKnownSha !== sha) {
+            try {
+                let cleanB64 = (remoteFileData.content || '').replace(/\s+/g, '');
+                if (!cleanB64 && remoteFileData.sha) {
+                    const blobRes = await fetch(
+                        `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(remoteFileData.sha)}`,
+                        { headers: ghHeaders }
+                    );
+                    if (blobRes.ok) {
+                        const blobData = await blobRes.json();
+                        cleanB64 = (blobData.content || '').replace(/\s+/g, '');
+                    }
+                }
+                if (cleanB64) {
+                    const rawRemote = decodeGitHubBase64Utf8(cleanB64);
+                    isRestoringFromGitHub = true;
+                    await restoreNodesFromBackupPayload(rawRemote, 'Enter E2EE password to merge remote GitHub notes:');
+                    isRestoringFromGitHub = false;
+                }
+            } catch (mergeErr) {
+                isRestoringFromGitHub = false;
+                console.warn('GitHub pre-sync merge warning:', mergeErr);
+            }
+        }
+
+        if (!silent) setBothStatus('Preparing notes backup...');
         const allNodes = Array.from(state.nodes.values());
-        let jsonContent = JSON.stringify(allNodes, null, 2);
+        const ghDeletedMap = getGitHubDeletedMap();
+        for (const n of allNodes) {
+            const delAt = ghDeletedMap[n.id] || 0;
+            if (delAt && (n.updated_at || n.created_at || 0) > delAt) {
+                delete ghDeletedMap[n.id];
+            }
+        }
+        saveGitHubDeletedMap(ghDeletedMap);
+
+        let jsonContent = JSON.stringify({
+            version: 2,
+            updated_at: Date.now(),
+            nodes: allNodes,
+            deletedMap: ghDeletedMap
+        }, null, 2);
         const e2eePass = state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass');
         if (state.e2eeEnabled && e2eePass && window.crypto?.subtle) {
             jsonContent = await encryptData(jsonContent, e2eePass);
         }
-        const encodedContent = btoa(unescape(encodeURIComponent(jsonContent)));
 
-        let sha = null;
-        try {
-            const checkFile = await fetch(`https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/notes.json?ref=${encodeURIComponent(settingsBranch)}`, {
-                headers: {
-                    'Authorization': `token ${token}`,
-                    'Accept': 'application/vnd.github.v3+json'
-                }
+        const payloadBytes = getUtf8ByteSize(jsonContent);
+        const LARGE_THRESHOLD_BYTES = 200 * 1024; // 200 KB -> staged gentle background upload
+        const MAX_SINGLE_FILE_BYTES = 45 * 1024 * 1024; // 45 MB safe GitHub Contents limit
+
+        // 1. If large backup (> 200 KB), gently upload changed notes individually in background first
+        const prevHashes = safeJsonParse(localStorage.getItem('cybernote_gh_note_hashes') || '{}', {});
+        const nextHashes = { ...prevHashes };
+        if (payloadBytes > LARGE_THRESHOLD_BYTES) {
+            const changedNodes = allNodes.filter(n => {
+                const h = `${n.updated_at || 0}|${(n.content || '').length}|${n.title || ''}`;
+                return prevHashes[n.id] !== h;
             });
-            if (checkFile.ok) {
-                const fileData = await checkFile.json();
-                sha = fileData.sha;
-            }
-        } catch (e) {}
 
-        const putRes = await fetch(`https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/notes.json`, {
-            method: 'PUT',
-            headers: {
-                'Authorization': `token ${token}`,
-                'Accept': 'application/vnd.github.v3+json',
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                message: `Update notes backup [${new Date().toISOString()}]`,
-                content: encodedContent,
-                branch: settingsBranch,
-                sha: sha || undefined
-            })
-        });
+            if (changedNodes.length > 0) {
+                const reasonLabel = `Large GitHub Backup (${formatBytesCompact(payloadBytes)}) — BG Sync`;
+                const chunkStart = Date.now();
+                let uploadedNodeBytes = 0;
+                const totalChangedBytes = changedNodes.reduce((acc, n) => acc + getUtf8ByteSize(JSON.stringify(n)), 0);
 
-        if (putRes.ok) {
-            const safeUser = escapeHtml(username);
-            const safeRepo = escapeHtml(repo);
-            if (statusDiv) {
-                statusDiv.innerHTML = `
-                    <div style="color:var(--success); font-weight:600;">Connected &amp; synced to GitHub!</div>
-                    <div style="font-size:0.8rem; margin-top:4px;">Repo: <b>${safeUser}/${safeRepo}</b></div>
-                    <div style="font-size:0.8rem;">Live: <code>https://${safeUser}.github.io/${safeRepo}/</code></div>
-                `;
+                for (let idx = 0; idx < changedNodes.length; idx++) {
+                    const n = changedNodes[idx];
+                    let nodeStr = JSON.stringify(n, null, 2);
+                    if (state.e2eeEnabled && e2eePass && window.crypto?.subtle) {
+                        nodeStr = await encryptData(nodeStr, e2eePass);
+                    }
+                    const nodeB64 = encodeGitHubBase64Utf8(nodeStr);
+                    const nodePath = `data/nodes/${encodeURIComponent(n.id)}.json`;
+
+                    let nodeSha = undefined;
+                    try {
+                        const chk = await fetch(
+                            `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/${nodePath}?ref=${encodeURIComponent(settingsBranch)}`,
+                            { headers: ghHeaders }
+                        );
+                        if (chk.status === 401) {
+                            handleGitHubAuthOrApiError(401, 'Token expired during upload', statusDiv, silent);
+                            updateFooterUploadProgress({ active: false });
+                            return;
+                        }
+                        if (chk.ok) {
+                            const d = await chk.json();
+                            nodeSha = d.sha;
+                        }
+                    } catch (e) {}
+
+                    const putNodeRes = await xhrPutJsonWithProgress(
+                        `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/${nodePath}`,
+                        { ...ghHeaders, 'Content-Type': 'application/json' },
+                        {
+                            message: `Sync note ${n.title || n.id}`,
+                            content: nodeB64,
+                            branch: settingsBranch,
+                            sha: nodeSha
+                        }
+                    );
+                    if (putNodeRes.status === 401) {
+                        handleGitHubAuthOrApiError(401, putNodeRes.json?.message, statusDiv, silent);
+                        updateFooterUploadProgress({ active: false });
+                        return;
+                    }
+                    if (putNodeRes.ok) {
+                        nextHashes[n.id] = `${n.updated_at || 0}|${(n.content || '').length}|${n.title || ''}`;
+                    }
+
+                    uploadedNodeBytes += getUtf8ByteSize(nodeStr);
+                    const elapsedSec = Math.max(0.2, (Date.now() - chunkStart) / 1000);
+                    const speedBps = uploadedNodeBytes / elapsedSec;
+                    const remBytes = Math.max(0, totalChangedBytes - uploadedNodeBytes);
+                    const etaSeconds = speedBps > 0 ? remBytes / speedBps : 0;
+                    const pct = ((idx + 1) / changedNodes.length) * (payloadBytes < MAX_SINGLE_FILE_BYTES ? 65 : 100);
+
+                    updateFooterUploadProgress({
+                        active: true,
+                        reason: `${reasonLabel} (${idx + 1}/${changedNodes.length})`,
+                        percent: pct,
+                        loadedBytes: uploadedNodeBytes,
+                        totalBytes: totalChangedBytes,
+                        speedBps,
+                        etaSeconds
+                    });
+
+                    // Gentle pause between per-note uploads so browser & GitHub API stay smooth
+                    await new Promise(r => setTimeout(r, 250));
+                }
+                safeLocalStorageSet('cybernote_gh_note_hashes', JSON.stringify(nextHashes));
             }
-            setSyncStatus('live', `Synced to GitHub (${username}/${repo})`);
-            showToast(`Synced to GitHub (${username}/${repo})`, 'success');
-        } else {
-            const errData = await putRes.json().catch(() => ({}));
-            throw new Error(errData.message || 'Failed to sync');
         }
+
+        // 2. Upload combined data/notes.json (with live XHR upload speed, time & bar) if < 45MB
+        if (payloadBytes < MAX_SINGLE_FILE_BYTES) {
+            const encodedContent = encodeGitHubBase64Utf8(jsonContent);
+            const showBarForThisUpload = payloadBytes > 40 * 1024;
+            const reasonText = payloadBytes > LARGE_THRESHOLD_BYTES
+                ? `Large GitHub Backup (${formatBytesCompact(payloadBytes)}) — Finalizing`
+                : `GitHub Backup (${formatBytesCompact(payloadBytes)})`;
+
+            const putRes = await xhrPutJsonWithProgress(
+                `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/notes.json`,
+                { ...ghHeaders, 'Content-Type': 'application/json' },
+                {
+                    message: `Update notes backup [${new Date().toISOString()}]`,
+                    content: encodedContent,
+                    branch: settingsBranch,
+                    sha: sha || undefined
+                },
+                (prog) => {
+                    if (showBarForThisUpload) {
+                        const basePct = payloadBytes > LARGE_THRESHOLD_BYTES ? 65 : 0;
+                        const scaledPct = basePct + (prog.percent * (100 - basePct) / 100);
+                        updateFooterUploadProgress({
+                            active: true,
+                            reason: reasonText,
+                            percent: scaledPct,
+                            loadedBytes: prog.loaded,
+                            totalBytes: prog.total,
+                            speedBps: prog.speedBps,
+                            etaSeconds: prog.etaSeconds
+                        });
+                    }
+                }
+            );
+
+            if (!putRes.ok) {
+                updateFooterUploadProgress({ active: false });
+                handleGitHubAuthOrApiError(putRes.status, putRes.json?.message || 'Failed to sync', statusDiv, silent);
+                return;
+            }
+
+            if (putRes.json?.content?.sha) {
+                localStorage.setItem('cybernote_gh_last_sha', putRes.json.content.sha);
+            }
+            for (const n of allNodes) {
+                nextHashes[n.id] = `${n.updated_at || 0}|${(n.content || '').length}|${n.title || ''}`;
+            }
+            safeLocalStorageSet('cybernote_gh_note_hashes', JSON.stringify(nextHashes));
+            if (showBarForThisUpload) {
+                updateFooterUploadProgress({
+                    active: true,
+                    reason: `GitHub Uploaded (${formatBytesCompact(payloadBytes)})`,
+                    percent: 100,
+                    loadedBytes: payloadBytes,
+                    totalBytes: payloadBytes,
+                    autoHideMs: 1800
+                });
+            }
+        } else {
+            // > 45MB: Upload lightweight manifest index pointing to per-note data/nodes/<id>.json files
+            const manifestStr = JSON.stringify({
+                version: 2,
+                updated_at: Date.now(),
+                nodeIds: allNodes.map(n => n.id),
+                deletedMap: ghDeletedMap
+            });
+            let manifestSha = undefined;
+            try {
+                const mChk = await fetch(
+                    `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/manifest.json?ref=${encodeURIComponent(settingsBranch)}`,
+                    { headers: ghHeaders }
+                );
+                if (mChk.ok) manifestSha = (await mChk.json()).sha;
+            } catch (e) {}
+            await xhrPutJsonWithProgress(
+                `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/manifest.json`,
+                { ...ghHeaders, 'Content-Type': 'application/json' },
+                {
+                    message: `Update large backup manifest [${new Date().toISOString()}]`,
+                    content: encodeGitHubBase64Utf8(manifestStr),
+                    branch: settingsBranch,
+                    sha: manifestSha
+                }
+            );
+            updateFooterUploadProgress({
+                active: true,
+                reason: `Large GitHub Backup Complete (${allNodes.length} notes)`,
+                percent: 100,
+                autoHideMs: 2000
+            });
+        }
+
+        const safeUser = escapeHtml(username);
+        const safeRepo = escapeHtml(repo);
+        if (!silent) {
+            setBothStatus(`
+                <div style="color:var(--success); font-weight:600;">Connected &amp; synced to GitHub!</div>
+                <div style="font-size:0.8rem; margin-top:4px;">Repo: <b>${safeUser}/${safeRepo}</b></div>
+                <div style="font-size:0.8rem;">Live: <code>https://${safeUser}.github.io/${safeRepo}/</code></div>
+            `);
+            showToast(`Synced to GitHub (${username}/${repo})`, 'success');
+        }
+        setSyncStatus('live', `Synced to GitHub (${username}/${repo})`);
     } catch (err) {
-        if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--danger);">Error: ${escapeHtml(err.message)}</span>`;
-        showToast(`GitHub Sync Error: ${err.message}`, true);
+        updateFooterUploadProgress({ active: false });
+        if (!silent) {
+            setBothStatus(`<span style="color:var(--danger);">Error: ${escapeHtml(err.message)}</span>`);
+            showToast(`GitHub Sync Error: ${err.message}`, true);
+        }
+    } finally {
+        isGitHubSyncInProgress = false;
     }
 }
 
+async function downloadFromGitHub(options = {}) {
+    const silent = Boolean(options && options.silent);
+    const { username, repo, token, branch } = getGitHubCredentialsFromInputs();
+    const tabStatus = document.getElementById('gh-tab-status');
+    const modalStatus = document.getElementById('gh-sync-status');
+    const dlBtn = document.getElementById('btn-gh-download-tab');
+
+    const setStatusHtml = (html) => {
+        if (tabStatus) tabStatus.innerHTML = html;
+        if (modalStatus) modalStatus.innerHTML = html;
+    };
+
+    if (!username || !repo || !token) {
+        if (!silent) {
+            const msg = 'Please enter repository (owner/repo) and Personal Access Token.';
+            setStatusHtml(`<span style="color:var(--danger);">${msg}</span>`);
+            showToast(msg, 'warning');
+        }
+        return;
+    }
+
+    if (!silent) state.githubTokenExpired = false;
+    saveLocalGitHubConfig({ username, repo, token, branch });
+    if (!silent) {
+        setStatusHtml('Downloading backup from GitHub...');
+        showToast('Downloading notes from GitHub...', 'info');
+    }
+    if (dlBtn) {
+        dlBtn.disabled = true;
+        dlBtn.textContent = 'Downloading...';
+    }
+
+    try {
+        const ghHeaders = {
+            'Authorization': `token ${token}`,
+            'Accept': 'application/vnd.github.v3+json'
+        };
+        const fileRes = await fetch(
+            `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/notes.json?ref=${encodeURIComponent(branch)}`,
+            { headers: ghHeaders }
+        );
+
+        if (fileRes.status === 401) {
+            const errBody = await fileRes.json().catch(() => ({}));
+            handleGitHubAuthOrApiError(401, errBody.message, modalStatus, silent);
+            return;
+        }
+
+        isRestoringFromGitHub = true;
+        let restoredTotal = 0;
+        let deletedTotal = 0;
+
+        if (fileRes.ok) {
+            const fileData = await fileRes.json();
+            let cleanB64 = (fileData.content || '').replace(/\s+/g, '');
+            if (!cleanB64 && fileData.sha) {
+                const blobRes = await fetch(
+                    `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(fileData.sha)}`,
+                    { headers: ghHeaders }
+                );
+                if (!blobRes.ok) throw new Error(`Failed to fetch backup blob (${blobRes.status})`);
+                const blobData = await blobRes.json();
+                cleanB64 = (blobData.content || '').replace(/\s+/g, '');
+            }
+            if (!cleanB64) throw new Error('Backup file is empty.');
+
+            const rawJson = decodeGitHubBase64Utf8(cleanB64);
+            const result = await restoreNodesFromBackupPayload(rawJson, 'Enter E2EE password to decrypt your GitHub backup:');
+            if (result.cancelled) {
+                setStatusHtml('<span style="color:var(--warning);">Decryption cancelled.</span>');
+                return;
+            }
+            restoredTotal = result.count;
+            deletedTotal = result.deletedCount || 0;
+            if (fileData.sha) localStorage.setItem('cybernote_gh_last_sha', fileData.sha);
+        } else if (fileRes.status === 404) {
+            // Fallback for > 45MB notebooks stored via data/manifest.json + data/nodes/<id>.json
+            const mRes = await fetch(
+                `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/manifest.json?ref=${encodeURIComponent(branch)}`,
+                { headers: ghHeaders }
+            );
+            if (!mRes.ok) {
+                if (!silent) throw new Error('Backup file (data/notes.json) not found in this repository/branch.');
+                return;
+            }
+            const mData = await mRes.json();
+            const manifestObj = JSON.parse(decodeGitHubBase64Utf8(mData.content));
+            const manifestDelMap = (manifestObj && manifestObj.deletedMap) || {};
+            const nodeIds = Array.isArray(manifestObj?.nodeIds)
+                ? manifestObj.nodeIds.filter(nid => !manifestDelMap[nid])
+                : [];
+            const fetchedNodes = [];
+            for (const nid of nodeIds) {
+                const nRes = await fetch(
+                    `https://api.github.com/repos/${encodeURIComponent(username)}/${encodeURIComponent(repo)}/contents/data/nodes/${encodeURIComponent(nid)}.json?ref=${encodeURIComponent(branch)}`,
+                    { headers: ghHeaders }
+                );
+                if (nRes.ok) {
+                    const nd = await nRes.json();
+                    const rawNode = decodeGitHubBase64Utf8(nd.content);
+                    let parsedNode = JSON.parse(rawNode);
+                    if (parsedNode && parsedNode.e2ee) {
+                        const pass = state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass') || prompt('Enter E2EE password to decrypt GitHub notes:');
+                        if (pass) parsedNode = JSON.parse(await decryptData(parsedNode, pass));
+                    }
+                    if (parsedNode && parsedNode.id) fetchedNodes.push(parsedNode);
+                }
+            }
+            const result = await restoreNodesFromBackupPayload(JSON.stringify({
+                version: 2,
+                updated_at: manifestObj.updated_at || Date.now(),
+                nodes: fetchedNodes,
+                deletedMap: manifestDelMap
+            }));
+            restoredTotal = result.count;
+            deletedTotal = result.deletedCount || 0;
+        } else {
+            const errBody = await fileRes.json().catch(() => ({}));
+            handleGitHubAuthOrApiError(fileRes.status, errBody.message || `GitHub returned status ${fileRes.status}`, modalStatus, silent);
+            return;
+        }
+
+        if (restoredTotal === 0 && deletedTotal === 0) {
+            if (!silent) {
+                setStatusHtml('<span style="color:var(--warning);">No notes found in GitHub backup.</span>');
+                showToast('No notes found in GitHub backup.', 'warning');
+            }
+            return;
+        }
+
+        if (restoredTotal === 0 && deletedTotal > 0) {
+            setStatusHtml(`<span style="color:var(--success); font-weight:600;">✓ Synced ${deletedTotal} deletion(s) from GitHub (${escapeHtml(username)}/${escapeHtml(repo)})!</span>`);
+            setSyncStatus('live', `Synced GitHub deletions (${username}/${repo})`);
+            if (!silent) showToast(`✓ Removed ${deletedTotal} deleted note(s) from GitHub sync!`, 'success');
+        } else {
+            const delSuffix = deletedTotal > 0 ? ` &amp; removed ${deletedTotal} deleted` : '';
+            const toastDelSuffix = deletedTotal > 0 ? ` & removed ${deletedTotal} deleted` : '';
+            setStatusHtml(`<span style="color:var(--success); font-weight:600;">✓ Downloaded &amp; restored ${restoredTotal} notes${delSuffix} from GitHub (${escapeHtml(username)}/${escapeHtml(repo)})!</span>`);
+            setSyncStatus('live', `Downloaded from GitHub (${username}/${repo})`);
+            if (!silent) showToast(`✓ Restored ${restoredTotal} notes${toastDelSuffix} from GitHub!`, 'success');
+        }
+    } catch (err) {
+        if (!silent) {
+            setStatusHtml(`<span style="color:var(--danger);">Error: ${escapeHtml(err.message)}</span>`);
+            showToast(`GitHub Download Error: ${err.message}`, true);
+        }
+    } finally {
+        isRestoringFromGitHub = false;
+        if (dlBtn) {
+            dlBtn.disabled = false;
+            dlBtn.textContent = 'Download';
+        }
+    }
+}
+window.downloadFromGitHub = downloadFromGitHub;
+
+async function restoreNodesFromBackupPayload(rawText, promptMessage = 'Enter E2EE password to decrypt backup:') {
+    let parsed = JSON.parse(rawText);
+
+    if (parsed && parsed.e2ee) {
+        const pass = state.e2eePassword || localStorage.getItem('cybernote_e2ee_pass') || prompt(promptMessage);
+        if (!pass) {
+            return { cancelled: true, count: 0 };
+        }
+        try {
+            const decrypted = await decryptData(parsed, pass);
+            parsed = JSON.parse(decrypted);
+        } catch (decErr) {
+            throw new Error('Failed to decrypt backup: incorrect password.');
+        }
+    }
+
+    const importedNodes = Array.isArray(parsed)
+        ? parsed
+        : (parsed && Array.isArray(parsed.nodes) ? parsed.nodes : []);
+
+    const ghDeletedMap = getGitHubDeletedMap();
+    const remoteDeletedMap = {};
+    if (parsed && !Array.isArray(parsed)) {
+        if (parsed.deletedMap && typeof parsed.deletedMap === 'object') {
+            for (const [id, ts] of Object.entries(parsed.deletedMap)) {
+                if (id && typeof ts === 'number') remoteDeletedMap[id] = ts;
+            }
+        }
+        if (Array.isArray(parsed.deletedIds)) {
+            const fallbackTs = parsed.updated_at || Date.now();
+            for (const id of parsed.deletedIds) {
+                if (id && !remoteDeletedMap[id]) remoteDeletedMap[id] = fallbackTs;
+            }
+        }
+    }
+
+    // Apply deletions from other devices (if deleted more recently than local edit)
+    let deletedAppliedCount = 0;
+    for (const [delId, delTime] of Object.entries(remoteDeletedMap)) {
+        const localNode = state.nodes.get(delId);
+        if (localNode) {
+            const localTime = localNode.updated_at || localNode.created_at || 0;
+            if (delTime >= localTime) {
+                state.nodes.delete(delId);
+                markNodeDeleted(delId, delTime);
+                ghDeletedMap[delId] = Math.max(ghDeletedMap[delId] || 0, delTime);
+                if (state.isServerMode) {
+                    fetch(`${API_BASE}/api/nodes/${encodeURIComponent(delId)}`, { method: 'DELETE' }).catch(() => {});
+                }
+                deletedAppliedCount++;
+            } else {
+                // Local was edited/restored more recently than remote deletion
+                delete ghDeletedMap[delId];
+            }
+        } else {
+            markNodeDeleted(delId, delTime);
+            ghDeletedMap[delId] = Math.max(ghDeletedMap[delId] || 0, delTime);
+        }
+    }
+    saveGitHubDeletedMap(ghDeletedMap);
+
+    if (importedNodes.length === 0 && deletedAppliedCount === 0) {
+        return { cancelled: false, count: 0 };
+    }
+
+    if (importedNodes.length > 0 && state.nodes.size === 1 && state.nodes.has('welcome-root')) {
+        state.nodes.delete('welcome-root');
+    }
+
+    let restoredCount = 0;
+    for (const n of importedNodes) {
+        if (!n || !n.id) continue;
+        const nodeTime = n.updated_at || n.created_at || 0;
+        const delTime = ghDeletedMap[n.id] || 0;
+        if (delTime && delTime >= nodeTime) {
+            continue;
+        }
+        if (delTime && nodeTime > delTime) {
+            unmarkNodeDeleted(n.id);
+        }
+        if (n.content && hasEscapedHtmlTags(n.content)) {
+            n.content = repairEscapedHtml(n.content);
+        }
+        n._contentLoaded = true;
+        const existing = state.nodes.get(n.id);
+        if (!existing || nodeTime >= (existing.updated_at || existing.created_at || 0)) {
+            state.nodes.set(n.id, n);
+            restoredCount++;
+        }
+    }
+
+    deduplicateNodes();
+    saveLocalNodesBackup();
+    renderTree();
+
+    if (state.activeNodeId && !state.nodes.has(state.activeNodeId)) {
+        selectNode(state.nodes.size > 0 ? state.nodes.keys().next().value : null);
+    } else if (state.nodes.size > 0 && !state.activeNodeId) {
+        selectNode(state.nodes.keys().next().value);
+    } else if (state.activeNodeId && state.nodes.has(state.activeNodeId)) {
+        selectNode(state.activeNodeId);
+    }
+
+    return { cancelled: false, count: restoredCount, deletedCount: deletedAppliedCount };
+}
+
 // --- Import / Export ---
+async function importJsonBackupFile(file) {
+    const statusDiv = document.getElementById('import-status');
+    if (!file) return;
+    if (statusDiv) statusDiv.textContent = 'Reading JSON backup...';
+
+    try {
+        const rawText = await file.text();
+        const result = await restoreNodesFromBackupPayload(rawText, 'Enter E2EE password to decrypt backup:');
+        if (result.cancelled) {
+            if (statusDiv) statusDiv.innerHTML = '<span style="color:var(--warning);">Decryption cancelled.</span>';
+            return;
+        }
+        if (result.count === 0) {
+            if (statusDiv) statusDiv.innerHTML = '<span style="color:var(--warning);">No valid notes found in JSON file.</span>';
+            return;
+        }
+
+        if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--success);">✓ Imported ${result.count} notes from JSON backup!</span>`;
+        showToast(`✓ Imported ${result.count} notes from JSON backup!`, 'success');
+        setTimeout(() => closeImportModal(), 1000);
+    } catch (err) {
+        if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--danger);">JSON import failed: ${escapeHtml(err.message)}</span>`;
+    }
+}
+
+function convertCherryTreeNodeToHtml(nodeElem) {
+    const parts = [];
+    for (const child of nodeElem.children) {
+        const tag = child.tagName;
+        if (tag === 'rich_text') {
+            let txt = escapeHtml(child.textContent || '').replace(/\r?\n/g, '<br>');
+            if (!txt) continue;
+
+            const weight = child.getAttribute('weight');
+            const style = child.getAttribute('style');
+            const underline = child.getAttribute('underline');
+            const strikethrough = child.getAttribute('strikethrough');
+            const family = child.getAttribute('family');
+            const fg = child.getAttribute('foreground');
+            const bg = child.getAttribute('background');
+            const scale = child.getAttribute('scale');
+            const link = child.getAttribute('link') || '';
+
+            if (family === 'monospace') txt = `<code>${txt}</code>`;
+            if (weight === 'heavy' || weight === 'bold') txt = `<strong>${txt}</strong>`;
+            if (style === 'italic') txt = `<em>${txt}</em>`;
+            if (underline === 'single') txt = `<u>${txt}</u>`;
+            if (strikethrough === 'true') txt = `<s>${txt}</s>`;
+
+            const inlineStyles = [];
+            if (fg && /^#[0-9a-fA-F]{3,8}$/.test(fg)) inlineStyles.push(`color:${fg}`);
+            if (bg && /^#[0-9a-fA-F]{3,8}$/.test(bg)) inlineStyles.push(`background-color:${bg}`);
+            if (inlineStyles.length) {
+                txt = `<span style="${inlineStyles.join(';')}">${txt}</span>`;
+            }
+
+            if (link.startsWith('webs ')) {
+                const rawHref = link.slice(5).trim();
+                if (/^https?:\/\//i.test(rawHref)) {
+                    txt = `<a href="${escapeHtml(rawHref)}" target="_blank" rel="noopener noreferrer">${txt}</a>`;
+                }
+            }
+
+            if (scale === 'h1' || scale === 'h2' || scale === 'h3') {
+                txt = `<${scale}>${txt}</${scale}>`;
+            }
+            parts.push(txt);
+        } else if (tag === 'codebox') {
+            const code = child.getAttribute('txt') || child.textContent || '';
+            const lang = escapeHtml((child.getAttribute('syntax') || 'code').toUpperCase());
+            parts.push(`<div class="code-box" contenteditable="false"><div class="code-box-header" contenteditable="false"><span>${lang}</span><button class="btn-copy-code" onclick="copySnippet(this)">Copy</button></div><pre><code>${escapeHtml(code)}</code></pre></div><p><br></p>`);
+        } else if (tag === 'table') {
+            const rows = Array.from(child.children).filter(c => c.tagName === 'row');
+            if (rows.length > 0) {
+                const trs = rows.map((rowEl, rIdx) => {
+                    const cells = Array.from(rowEl.children).filter(c => c.tagName === 'cell');
+                    const cellTag = rIdx === 0 ? 'th' : 'td';
+                    return `<tr>${cells.map(c => `<${cellTag}>${escapeHtml(c.textContent || '').replace(/\r?\n/g, '<br>')}</${cellTag}>`).join('')}</tr>`;
+                }).join('');
+                parts.push(`<table><tbody>${trs}</tbody></table><p><br></p>`);
+            }
+        }
+    }
+    return parts.join('');
+}
+
+async function importCherryTreeXmlFile(file) {
+    const statusDiv = document.getElementById('import-status');
+    if (!file) return;
+    if (statusDiv) statusDiv.textContent = 'Parsing CherryTree XML (.ctd)...';
+
+    try {
+        const xmlText = await file.text();
+        const doc = new DOMParser().parseFromString(xmlText, 'application/xml');
+        if (doc.querySelector('parsererror')) {
+            throw new Error('Invalid CherryTree XML (.ctd) file.');
+        }
+
+        const rootEl = doc.documentElement;
+        if (!rootEl || rootEl.tagName !== 'cherrytree') {
+            throw new Error('File does not appear to be a valid CherryTree XML (.ctd) document.');
+        }
+
+        const importedNodes = [];
+        const now = Date.now();
+        let fallbackSeq = 0;
+
+        function walkXmlNode(nodeElem, parentId, pos) {
+            fallbackSeq++;
+            const uId = nodeElem.getAttribute('unique_id') || `${now}-${fallbackSeq}`;
+            const targetId = `ct-${uId}`;
+            const title = nodeElem.getAttribute('name') || 'Untitled';
+            const tags = nodeElem.getAttribute('tags') || '';
+            const syntax = nodeElem.getAttribute('prog_lang') || '';
+            const tsC = parseInt(nodeElem.getAttribute('ts_creation') || '0', 10) || 0;
+            const tsM = parseInt(nodeElem.getAttribute('ts_lastsave') || '0', 10) || 0;
+            const childNodes = Array.from(nodeElem.children).filter(c => c.tagName === 'node');
+            const isFolder = childNodes.length > 0 && !convertCherryTreeNodeToHtml(nodeElem).trim();
+
+            const icon = isFolder
+                ? 'folder'
+                : (syntax && syntax.includes('sh') ? 'terminal' : (syntax && syntax !== 'custom-colors' ? 'code' : 'file-text'));
+
+            importedNodes.push({
+                id: targetId,
+                parent_id: parentId,
+                title,
+                content: convertCherryTreeNodeToHtml(nodeElem),
+                icon,
+                tags,
+                color: '',
+                position: pos,
+                is_folder: isFolder ? 1 : 0,
+                is_expanded: 1,
+                is_pinned: 0,
+                is_readonly: 0,
+                created_at: tsC ? tsC * 1000 : now,
+                updated_at: tsM ? tsM * 1000 : now,
+                _contentLoaded: true
+            });
+
+            childNodes.forEach((childEl, idx) => walkXmlNode(childEl, targetId, idx));
+        }
+
+        const topNodes = Array.from(rootEl.children).filter(c => c.tagName === 'node');
+        topNodes.forEach((el, idx) => walkXmlNode(el, null, idx));
+
+        if (importedNodes.length === 0) {
+            if (statusDiv) statusDiv.innerHTML = '<span style="color:var(--warning);">No nodes found in CherryTree file.</span>';
+            return;
+        }
+
+        if (state.nodes.size === 1 && state.nodes.has('welcome-root')) {
+            state.nodes.delete('welcome-root');
+        }
+
+        for (const n of importedNodes) {
+            unmarkNodeDeleted(n.id);
+            state.nodes.set(n.id, n);
+            if (state.isServerMode) {
+                fetch(`${API_BASE}/api/nodes`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(n)
+                }).catch(() => {});
+            }
+        }
+
+        deduplicateNodes();
+        saveLocalNodesBackup();
+        renderTree();
+        selectNode(importedNodes[0].id);
+        scheduleManifestUploadToDrive();
+        if (isUserSignedIn()) {
+            saveAllNotesToDrive(true).catch(() => {});
+        }
+
+        if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--success);">✓ Imported ${importedNodes.length} notes from CherryTree XML!</span>`;
+        showToast(`✓ Imported ${importedNodes.length} notes from CherryTree (.ctd)!`, 'success');
+        setTimeout(() => closeImportModal(), 1000);
+    } catch (err) {
+        if (statusDiv) statusDiv.innerHTML = `<span style="color:var(--danger);">CherryTree import failed: ${escapeHtml(err.message)}</span>`;
+    }
+}
+
 function openImportModal() {
-    document.getElementById('import-modal').style.display = 'flex';
+    const modal = document.getElementById('import-modal');
+    if (modal) modal.style.display = 'flex';
+    const serverGroup = document.getElementById('import-server-path-group');
+    const doImportBtn = document.getElementById('btn-do-import');
+    if (serverGroup) serverGroup.style.display = state.isServerMode ? 'block' : 'none';
+    if (doImportBtn) doImportBtn.style.display = state.isServerMode ? 'inline-flex' : 'none';
+    const statusDiv = document.getElementById('import-status');
+    if (statusDiv) statusDiv.textContent = '';
+
+    const fileInput = document.getElementById('import-backup-file-input');
+    if (fileInput && !fileInput.dataset.bound) {
+        fileInput.dataset.bound = '1';
+        fileInput.onchange = (e) => {
+            const file = e.target.files?.[0];
+            if (file) {
+                const name = file.name.toLowerCase();
+                if (name.endsWith('.ctd') || name.endsWith('.xml')) {
+                    importCherryTreeXmlFile(file);
+                } else if (name.endsWith('.ctb')) {
+                    if (statusDiv) {
+                        statusDiv.innerHTML = '<span style="color:var(--warning);">Binary <code>.ctb</code> files require local server mode. In CherryTree, use File → Export → XML (<code>.ctd</code>) to import directly in the browser.</span>';
+                    }
+                } else {
+                    importJsonBackupFile(file);
+                }
+            }
+            e.target.value = '';
+        };
+    }
 }
 
 function closeImportModal() {
@@ -10907,8 +13183,11 @@ function updateUndoRedoUI() {
 }
 
 // --- Word Stats & Editor Input ---
-function handleEditorInput() {
+function handleEditorInput(e) {
     if (state.isReadOnly) return;
+    if (!e || !e.isComposing) {
+        cleanupColorTypingSpans();
+    }
     if (state.activeNodeId && state.nodes.has(state.activeNodeId)) {
         const node = state.nodes.get(state.activeNodeId);
         node._userActuallyTyped = true;
@@ -10919,6 +13198,7 @@ function handleEditorInput() {
     updateDocumentStats();
     scheduleSave('content', noteEditor.innerHTML);
     pushHistorySnapshot(false);
+    scheduleGitHubAutoSync();
 }
 
 function updateWordStats() {
@@ -11285,17 +13565,13 @@ function updateSettingsUI() {
     const sizeKb = (sizeBytes / 1024).toFixed(1);
 
     const isExplicitlyLoggedOut = localStorage.getItem('cybernote_logged_out') === '1';
+    const hasValidToken = Boolean(state.googleUser && !isExplicitlyLoggedOut && isGoogleSessionValid());
 
-    if (state.googleUser && !isExplicitlyLoggedOut) {
+    if (hasValidToken) {
         if (nameEl) nameEl.textContent = state.googleUser.name || 'Google User';
         if (pillEl) {
-            if (state.googleAccessToken) {
-                pillEl.textContent = '● Connected';
-                pillEl.className = 'status-pill status-pill-online';
-            } else {
-                pillEl.textContent = '● Ready to Sync';
-                pillEl.className = 'status-pill status-pill-online';
-            }
+            pillEl.textContent = '● Connected';
+            pillEl.className = 'status-pill status-pill-online';
         }
         if (detailEl) detailEl.textContent = state.googleUser.email || 'Auto-Sync Active';
         if (avatarImg && state.googleUser.picture) {
@@ -11315,12 +13591,13 @@ function updateSettingsUI() {
             storageSubtext.style.color = 'var(--success)';
         }
     } else {
-        if (nameEl) nameEl.textContent = 'Guest User';
+        const isExpiredSession = Boolean(state.googleUser && !isExplicitlyLoggedOut);
+        if (nameEl) nameEl.textContent = isExpiredSession ? (state.googleUser.name || 'Session Expired') : 'Guest User';
         if (pillEl) {
-            pillEl.textContent = 'Offline Mode';
+            pillEl.textContent = isExpiredSession ? 'Session Expired (Signed Out)' : 'Offline Mode';
             pillEl.className = 'status-pill status-pill-offline';
         }
-        if (detailEl) detailEl.textContent = 'Google Drive Cloud Sync Paused';
+        if (detailEl) detailEl.textContent = isExpiredSession ? 'Token expired — Sign in again to resume Google Drive sync' : 'Google Drive Cloud Sync Paused';
         if (avatarImg) avatarImg.style.display = 'none';
         if (placeholder) placeholder.style.display = 'flex';
         if (loggedOutSection) loggedOutSection.style.display = 'flex';
@@ -11362,6 +13639,9 @@ function updateSettingsUI() {
         if (e2eePassGroup) e2eePassGroup.style.display = state.e2eeEnabled ? 'block' : 'none';
         if (e2eePass && state.e2eePassword) e2eePass.value = state.e2eePassword;
     }
+
+    // 6. GitHub Sync settings fields
+    syncGitHubSettingsInputs();
 }
 
 const OFFICIAL_BUG_URL = 'https://github.com/Prekarshamaxx123/CyberNote/issues';
@@ -11382,9 +13662,27 @@ function saveGitHubSettingsFromTab() {
     localStorage.setItem('cybernote_gh_token', token);
     localStorage.setItem('cybernote_gh_repo', repo);
     localStorage.setItem('cybernote_gh_branch', branch);
+    state.githubTokenExpired = false;
 
     connectAndSyncGitHub();
 }
+
+function downloadFromGitHubFromTab() {
+    const token = document.getElementById('gh-token-settings')?.value.trim();
+    const repo = document.getElementById('gh-repo-settings')?.value.trim();
+    const branch = document.getElementById('gh-branch-settings')?.value.trim() || 'main';
+
+    if (token) state.githubToken = token;
+    if (repo) state.githubRepo = repo;
+    if (branch) state.githubBranch = branch;
+
+    if (token) localStorage.setItem('cybernote_gh_token', token);
+    if (repo) localStorage.setItem('cybernote_gh_repo', repo);
+    if (branch) localStorage.setItem('cybernote_gh_branch', branch);
+
+    downloadFromGitHub();
+}
+window.downloadFromGitHubFromTab = downloadFromGitHubFromTab;
 
 // ==========================================================================
 // SMART TAB ENGINE (Column Tab Stops, Table Navigation & Multi-line Indent)
@@ -11934,6 +14232,16 @@ function setupEventListeners() {
     const navAllNotes = document.getElementById('nav-all-notes');
     if (navAllNotes) navAllNotes.onclick = showAllNotesView;
 
+    // Local Browser Trash Navigation & Actions
+    const navTrash = document.getElementById('nav-trash');
+    if (navTrash) navTrash.onclick = showTrashView;
+    const trashSearch = document.getElementById('trash-search-input');
+    if (trashSearch) trashSearch.oninput = renderTrashView;
+    const btnTrashRestoreAll = document.getElementById('btn-trash-restore-all');
+    if (btnTrashRestoreAll) btnTrashRestoreAll.onclick = restoreAllFromTrash;
+    const btnTrashClearAll = document.getElementById('btn-trash-clear-all');
+    if (btnTrashClearAll) btnTrashClearAll.onclick = clearAllTrash;
+
     // Google Sign-In & Settings Hub
     const btnHeaderLogin = document.getElementById('btn-header-login');
     if (btnHeaderLogin) btnHeaderLogin.onclick = requestGoogleLogin;
@@ -11941,8 +14249,9 @@ function setupEventListeners() {
     if (btnNoNoteSignin) btnNoNoteSignin.onclick = requestGoogleLogin;
     const btnHeaderSignout = document.getElementById('btn-header-signout');
     if (btnHeaderSignout) btnHeaderSignout.onclick = signoutGoogle;
-    if (btnGoogleLogin) btnGoogleLogin.onclick = requestGoogleLogin;
     if (userProfileBadge) userProfileBadge.onclick = () => openSettingsModal('tab-gdrive');
+    const btnToggleUsername = document.getElementById('btn-toggle-username');
+    if (btnToggleUsername) btnToggleUsername.onclick = toggleUsernameVisibility;
     const btnOpenSettings = document.getElementById('btn-open-settings');
     if (btnOpenSettings) btnOpenSettings.onclick = () => openSettingsModal('tab-gdrive');
     const syncStatusBadge = document.getElementById('sync-status');
@@ -11960,9 +14269,6 @@ function setupEventListeners() {
             }
         };
     }
-    const btnOpenDrive = document.getElementById('btn-open-drive-modal');
-    if (btnOpenDrive) btnOpenDrive.onclick = () => openSettingsModal('tab-gdrive');
-
     // Settings Modal Tab Buttons
     document.querySelectorAll('.settings-tab-btn').forEach(btn => {
         btn.onclick = () => switchSettingsTab(btn.dataset.tab);
@@ -11978,16 +14284,14 @@ function setupEventListeners() {
     const btnSettingsSignout = document.getElementById('btn-settings-signout');
     if (btnSettingsSignout) btnSettingsSignout.onclick = signoutGoogle;
 
-    // Header & Sidebar Two-Way Sync Buttons
-    const btnHeaderSync = document.getElementById('btn-header-sync');
-    if (btnHeaderSync) btnHeaderSync.onclick = () => triggerTwoWaySync(false);
+    // Sidebar & Settings Two-Way Sync Buttons
     const btnSidebarSync = document.getElementById('btn-sidebar-sync');
     if (btnSidebarSync) btnSidebarSync.onclick = () => triggerTwoWaySync(false);
     const btnSettingsSync = document.getElementById('btn-settings-sync-now');
     if (btnSettingsSync) btnSettingsSync.onclick = () => triggerTwoWaySync(false);
 
-    // Note-Level Fast Direct Sync Buttons (Editor ribbon, Note-meta bar, and Mobile bottom bar)
-    const syncTriggers = document.querySelectorAll('.btn-sync-active-note-trigger, #btn-sync-active-note, #btn-sync-active-note-meta, #m-btn-sync-note');
+    // Note-Level Fast Direct Sync Buttons (Note-meta bar and Mobile bottom bar)
+    const syncTriggers = document.querySelectorAll('.btn-sync-active-note-trigger, #btn-sync-active-note-meta, #m-btn-sync-note');
     syncTriggers.forEach(btn => {
         btn.addEventListener('mousedown', () => {
             isSyncButtonPressed = true;
@@ -12079,15 +14383,6 @@ function setupEventListeners() {
             requestGoogleLogin();
         };
     }
-    const btnWelcomeSkip = document.getElementById('btn-welcome-skip');
-    if (btnWelcomeSkip) {
-        btnWelcomeSkip.onclick = () => {
-            const isExplicitlyLoggedOut = localStorage.getItem('cybernote_logged_out') === '1';
-            if (state.googleUser && !isExplicitlyLoggedOut) {
-                closeWelcomeModal();
-            }
-        };
-    }
 
     // Shield mandatory authentication modal against backdrop clicks and Escape key dismiss
     window.addEventListener('click', (e) => {
@@ -12138,22 +14433,6 @@ function setupEventListeners() {
     if (e2eePassInput) e2eePassInput.oninput = (e) => handleE2eePassword(e.target.value);
     const settingsE2eePass = document.getElementById('settings-e2ee-password');
     if (settingsE2eePass) settingsE2eePass.oninput = (e) => handleE2eePassword(e.target.value);
-
-    const handleClientIdChange = (val) => {
-        const trimmed = val.trim();
-        localStorage.setItem('cybernote_client_id', trimmed);
-        const in1 = document.getElementById('google-client-id-input');
-        if (in1 && in1.value !== trimmed) in1.value = trimmed;
-        const in2 = document.getElementById('settings-google-client-id');
-        if (in2 && in2.value !== trimmed) in2.value = trimmed;
-        initGoogleAuth();
-        showToast('Google Client ID updated');
-    };
-
-    const clientIdInput = document.getElementById('google-client-id-input');
-    if (clientIdInput) clientIdInput.onchange = (e) => handleClientIdChange(e.target.value);
-    const settingsClientIdInput = document.getElementById('settings-google-client-id');
-    if (settingsClientIdInput) settingsClientIdInput.onchange = (e) => handleClientIdChange(e.target.value);
 
     setupTagInteractions();
 
@@ -12284,8 +14563,6 @@ function setupEventListeners() {
         };
     });
 
-    const btnDriveSave = document.getElementById('btn-drive-save');
-    if (btnDriveSave) btnDriveSave.onclick = triggerDriveSave;
     const btnDriveDownload = document.getElementById('btn-drive-download');
     if (btnDriveDownload) btnDriveDownload.onclick = triggerDriveDownload;
 
@@ -12308,19 +14585,23 @@ function setupEventListeners() {
     // Colors & Swatch Indicators
     const textColorPicker = document.getElementById('text-color-picker');
     if (textColorPicker) {
-        textColorPicker.oninput = (e) => {
+        const applyPickerTextColor = (e) => {
             const ind = document.getElementById('text-color-indicator');
             if (ind) ind.style.backgroundColor = e.target.value;
             execFormat('foreColor', e.target.value);
         };
+        textColorPicker.oninput = applyPickerTextColor;
+        textColorPicker.onchange = applyPickerTextColor;
     }
     const bgColorPicker = document.getElementById('bg-color-picker');
     if (bgColorPicker) {
-        bgColorPicker.oninput = (e) => {
+        const applyPickerBgColor = (e) => {
             const ind = document.getElementById('bg-color-indicator');
             if (ind) ind.style.backgroundColor = e.target.value;
             execFormat('hiliteColor', e.target.value);
         };
+        bgColorPicker.oninput = applyPickerBgColor;
+        bgColorPicker.onchange = applyPickerBgColor;
     }
 
     // Alignments
@@ -12416,15 +14697,6 @@ function setupEventListeners() {
     const btnDrawShape = document.getElementById('btn-draw-shape');
     if (btnDrawShape) btnDrawShape.onclick = (e) => toggleRibbonPopover('shape-palette-popover', btnDrawShape, e);
 
-    const btnTimeline = document.getElementById('btn-insert-timeline');
-    if (btnTimeline) btnTimeline.onclick = insertTimeline;
-
-    const btnQuoteCard = document.getElementById('btn-insert-quote');
-    if (btnQuoteCard) btnQuoteCard.onclick = insertQuoteCard;
-
-    const btnFancyDivider = document.getElementById('btn-insert-divider-fancy');
-    if (btnFancyDivider) btnFancyDivider.onclick = insertFancyDivider;
-
     const btnZenMode = document.getElementById('btn-zen-mode');
     if (btnZenMode) btnZenMode.onclick = toggleZenMode;
 
@@ -12445,7 +14717,7 @@ function setupEventListeners() {
     // Prevent toolbar click from stealing focus from noteEditor
     document.querySelector('.editor-ribbon')?.addEventListener('mousedown', (e) => {
         saveSelection();
-        if (e.target.closest('button, .popover-item, .emoji-chip, .color-indicator-bar')) {
+        if (e.target.closest('button, .popover-item, .emoji-chip, .color-indicator-bar, .ribbon-quick-swatch')) {
             e.preventDefault();
         }
     });
@@ -12531,14 +14803,6 @@ function setupEventListeners() {
     if (overlayAlignRight) {
         overlayAlignRight.onclick = (e) => { e.preventDefault(); e.stopPropagation(); setImageAlign('right'); };
     }
-    const overlayMoveUp = document.getElementById('btn-overlay-move-up');
-    if (overlayMoveUp) {
-        overlayMoveUp.onclick = (e) => { e.preventDefault(); e.stopPropagation(); moveActiveImageUp(); };
-    }
-    const overlayMoveDown = document.getElementById('btn-overlay-move-down');
-    if (overlayMoveDown) {
-        overlayMoveDown.onclick = (e) => { e.preventDefault(); e.stopPropagation(); moveActiveImageDown(); };
-    }
 
     // Floating Table Toolbar Actions
     document.getElementById('btn-tbl-add-row-above').onclick = () => addTableRow(true);
@@ -12561,29 +14825,11 @@ function setupEventListeners() {
     if (btnTblColNarrower) btnTblColNarrower.onclick = () => adjustActiveColWidth(-30);
 
     // Node Actions
-    const btnNewRoot = document.getElementById('btn-new-root');
-    if (btnNewRoot) btnNewRoot.onclick = () => createNewRootNode('note');
-    const btnNewMeta = document.getElementById('btn-new-note-meta');
-    if (btnNewMeta) btnNewMeta.onclick = () => createNewRootNode('note');
     const btnSidebarNewNote = document.getElementById('btn-sidebar-new-note');
     if (btnSidebarNewNote) btnSidebarNewNote.onclick = () => createNewRootNode('note');
     const btnSidebarNewFolder = document.getElementById('btn-sidebar-new-folder');
     if (btnSidebarNewFolder) btnSidebarNewFolder.onclick = () => createNewRootNode('folder');
-    const btnKeepNewNote = document.getElementById('btn-keep-new-note');
-    if (btnKeepNewNote) btnKeepNewNote.onclick = () => createNewRootNode('note');
-    const btnKeepNewFolder = document.getElementById('btn-keep-new-folder');
-    if (btnKeepNewFolder) btnKeepNewFolder.onclick = () => createNewRootNode('folder');
 
-    const btnPin = document.getElementById('btn-pin-node');
-    if (btnPin) btnPin.onclick = togglePinActiveNode;
-    const btnRename = document.getElementById('btn-rename-node');
-    if (btnRename) btnRename.onclick = renameActiveNode;
-    const btnAddSub = document.getElementById('btn-add-subnode');
-    if (btnAddSub) btnAddSub.onclick = () => {
-        if (state.activeNodeId) createSubNode(state.activeNodeId, 'note');
-    };
-    const btnDup = document.getElementById('btn-duplicate-node');
-    if (btnDup) btnDup.onclick = duplicateCurrentNode;
     const btnToggleRo = document.getElementById('btn-toggle-readonly');
     if (btnToggleRo) btnToggleRo.onclick = () => toggleReadOnlyMode();
     const btnTogglePwd = document.getElementById('btn-toggle-password-lock');
@@ -12594,12 +14840,6 @@ function setupEventListeners() {
             if (state.activeNodeId) openPasswordLockModal(state.activeNodeId);
         };
     }
-    const btnDel = document.getElementById('btn-delete-node');
-    if (btnDel) btnDel.onclick = () => {
-        if (state.activeNodeId) deleteNode(state.activeNodeId);
-    };
-    const readonlyBadge = document.getElementById('readonly-badge');
-    if (readonlyBadge) readonlyBadge.onclick = () => toggleReadOnlyMode();
     const btnRibbonLock = document.getElementById('btn-ribbon-lock');
     if (btnRibbonLock) btnRibbonLock.onclick = () => toggleReadOnlyMode();
 
@@ -12738,8 +14978,6 @@ function setupEventListeners() {
     };
 
     // Node Color
-    const btnNodeColor = document.getElementById('btn-node-color');
-    if (btnNodeColor) btnNodeColor.onclick = openNodeColorModal;
     if (titleColorDot) titleColorDot.onclick = openNodeColorModal;
     document.querySelectorAll('.node-color-choice').forEach(btn => {
         btn.onclick = () => applyNodeColor(btn.dataset.color);
@@ -12751,18 +14989,6 @@ function setupEventListeners() {
             applyNodeColor(hex);
         };
     }
-
-    // Node Move Up / Down (if present)
-    const btnMoveUp = document.getElementById('btn-move-up');
-    if (btnMoveUp) btnMoveUp.onclick = () => moveActiveNode('up');
-    const btnMoveDown = document.getElementById('btn-move-down');
-    if (btnMoveDown) btnMoveDown.onclick = () => moveActiveNode('down');
-
-    // Expand / Collapse all (if present)
-    const btnExpandAll = document.getElementById('btn-expand-all');
-    if (btnExpandAll) btnExpandAll.onclick = expandAll;
-    const btnCollapseAll = document.getElementById('btn-collapse-all');
-    if (btnCollapseAll) btnCollapseAll.onclick = collapseAll;
 
     // Icon Picker
     if (iconPickerBtn) iconPickerBtn.onclick = openIconModal;
@@ -12781,18 +15007,10 @@ function setupEventListeners() {
     // Tree Info & Modals
     const btnAbout = document.getElementById('btn-about');
     if (btnAbout) btnAbout.onclick = openAboutModal;
-    const btnTreeInfo = document.getElementById('btn-tree-info');
-    if (btnTreeInfo) btnTreeInfo.onclick = openTreeInfoModal;
-    const btnGhSync = document.getElementById('btn-github-sync');
-    if (btnGhSync) btnGhSync.onclick = openGitHubModal;
     const btnGhSave = document.getElementById('btn-gh-save');
     if (btnGhSave) btnGhSave.onclick = connectAndSyncGitHub;
-    const btnImportCt = document.getElementById('btn-import-ct');
-    if (btnImportCt) btnImportCt.onclick = openImportModal;
     const btnDoImport = document.getElementById('btn-do-import');
     if (btnDoImport) btnDoImport.onclick = doImportCherryTree;
-    const btnExport = document.getElementById('btn-export');
-    if (btnExport) btnExport.onclick = exportNotes;
 
     // Network Offline / Online Auto-Sync Detection
     window.addEventListener('online', async () => {
@@ -12988,10 +15206,8 @@ function setupEventListeners() {
     };
 
     const toggleSidebarBtn = document.getElementById('btn-toggle-sidebar');
-    const toggleSidebarRibbonBtn = document.getElementById('btn-toggle-sidebar-view');
     const sidebarBackdrop = document.getElementById('mobile-sidebar-backdrop');
     if (toggleSidebarBtn) toggleSidebarBtn.onclick = toggleSidebar;
-    if (toggleSidebarRibbonBtn) toggleSidebarRibbonBtn.onclick = toggleSidebar;
     if (sidebarBackdrop) {
         sidebarBackdrop.onclick = () => {
             document.getElementById('sidebar')?.classList.remove('open');
@@ -13714,9 +15930,9 @@ function setupMobileBottomToolbar() {
 
     // 1. Prevent tapping toolbar buttons from stealing focus or closing the virtual keyboard
     const preventFocusSteal = (e) => {
+        saveSelection();
         if (e.target.closest('select, input')) return;
         if (e.target.closest('button, .m-color-swatch')) {
-            saveSelection();
             e.preventDefault();
         }
     };
@@ -13896,7 +16112,7 @@ function setupMobileBottomToolbar() {
     noteEditor.addEventListener('focus', () => setTimeout(syncKeyboardViewport, 80));
     noteEditor.addEventListener('blur', () => setTimeout(syncKeyboardViewport, 80));
     noteEditor.addEventListener('keyup', () => {
-        if (window.innerWidth <= 820 && window.visualViewport) {
+        if (window.innerWidth <= 768 && window.visualViewport) {
             ensureCaretVisibleAboveMobileBar(window.visualViewport.height);
         }
     });
@@ -13929,10 +16145,68 @@ function ensureCaretVisibleAboveMobileBar(visibleViewportHeight) {
 // ==========================================================================
 let deferredInstallPrompt = null;
 
+let pwaUpdatePopupShown = false;
+function showPwaUpdatePopup() {
+    if (pwaUpdatePopupShown || document.getElementById('pwa-update-popup')) return;
+    pwaUpdatePopupShown = true;
+
+    const popup = document.createElement('div');
+    popup.id = 'pwa-update-popup';
+    popup.className = 'pwa-update-popup';
+    popup.innerHTML = `
+        <div class="pwa-update-text">
+            <b>Update Available</b><br>
+            <span style="color:var(--text-secondary); font-size:0.76rem;">A new version of CyberNote is ready. Refresh to apply updates.</span>
+        </div>
+        <div class="pwa-update-actions">
+            <button type="button" id="btn-pwa-refresh-now" class="btn btn-primary btn-sm">Refresh</button>
+            <button type="button" id="btn-pwa-refresh-later" class="btn btn-secondary btn-sm">Later</button>
+        </div>
+    `;
+    document.body.appendChild(popup);
+
+    const btnRefresh = document.getElementById('btn-pwa-refresh-now');
+    const btnLater = document.getElementById('btn-pwa-refresh-later');
+    if (btnRefresh) {
+        btnRefresh.onclick = () => window.location.reload();
+    }
+    if (btnLater) {
+        btnLater.onclick = () => popup.remove();
+    }
+}
+
 if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+        if (event.data && event.data.type === 'CYBERNOTE_UPDATE_AVAILABLE') {
+            showPwaUpdatePopup();
+        }
+    });
+
     window.addEventListener('load', () => {
         navigator.serviceWorker.register('./sw.js').then((reg) => {
             console.log('✓ CyberNote Service Worker active:', reg.scope);
+
+            if (reg.waiting && navigator.serviceWorker.controller) {
+                showPwaUpdatePopup();
+            }
+
+            reg.addEventListener('updatefound', () => {
+                const newWorker = reg.installing;
+                if (!newWorker) return;
+                newWorker.addEventListener('statechange', () => {
+                    if (newWorker.state === 'installed' && navigator.serviceWorker.controller) {
+                        newWorker.postMessage({ type: 'SKIP_WAITING' });
+                        showPwaUpdatePopup();
+                    }
+                });
+            });
+
+            if (navigator.onLine) {
+                reg.update().catch(() => {});
+            }
+            setInterval(() => {
+                if (navigator.onLine) reg.update().catch(() => {});
+            }, 30 * 60 * 1000);
         }).catch((err) => {
             console.warn('ServiceWorker registration note:', err);
         });
