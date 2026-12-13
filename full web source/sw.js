@@ -1,6 +1,6 @@
 // CyberNote 🛡️ - Service Worker for 100% Offline-First PWA Execution
 const BASE_PATH = self.location.pathname.replace(/\/sw\.js$/, '') || '';
-const CACHE_NAME = 'cybernote-v46-offline-cache';
+const CACHE_NAME = 'cybernote-v47-offline-cache';
 
 const ASSETS_TO_CACHE = [
     `${BASE_PATH}/`,
@@ -9,9 +9,9 @@ const ASSETS_TO_CACHE = [
     `${BASE_PATH}/privacy.html`,
     `${BASE_PATH}/terms.html`,
     `${BASE_PATH}/style.css`,
-    `${BASE_PATH}/style.css?v=20261213_gh_delta_v46`,
+    `${BASE_PATH}/style.css?v=20261213_gh_delta_v47`,
     `${BASE_PATH}/app.js`,
-    `${BASE_PATH}/app.js?v=20261213_gh_delta_v46`,
+    `${BASE_PATH}/app.js?v=20261213_gh_delta_v47`,
     `${BASE_PATH}/manifest.json`,
     `${BASE_PATH}/icons/icon-192.png`,
     `${BASE_PATH}/icons/icon-512.png`
