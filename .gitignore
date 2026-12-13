@@ -13,6 +13,9 @@ data/*.db-shm
 *.log
 client_secret*.json
 credentials*.json
+token_config.php
+**/token_config.php
+full web source/api/token_config.php
 
 # OS files
 .DS_Store
@@ -20,4 +23,4 @@ Thumbs.db
 
 # Generated outputs & bundles
 cybernote_main_web_update.zip
-full web source/
+ithink.zip

@@ -127,14 +127,6 @@
                 <button id="btn-header-redo" class="icon-btn-header btn-redo-target" title="Redo (Ctrl+Y)">
                     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3L21 13"/></svg>
                 </button>
-                <button id="btn-drive-save" class="btn-sync-now btn-drive-save" title="Save to Google Drive - Upload all notes to cloud">
-                    <svg id="drive-save-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                        <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
-                        <polyline points="16 16 12 12 8 16"/>
-                        <line x1="12" y1="12" x2="12" y2="21"/>
-                    </svg>
-                    <span id="drive-save-text">Save</span>
-                </button>
                 <button id="btn-drive-download" class="btn-sync-now btn-drive-download" title="Download from Google Drive - Pull latest notes from cloud">
                     <svg id="drive-download-svg" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                         <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/>
@@ -142,6 +134,7 @@
                         <line x1="12" y1="16" x2="12" y2="7"/>
                     </svg>
                     <span id="drive-download-text">Download</span>
+                    <span id="drive-download-dot" class="drive-download-dot" style="display: none;" title="New edit available"></span>
                 </button>
             </div>
         </div>
@@ -183,6 +176,9 @@
             <div id="user-profile-badge" class="user-profile-badge" style="display: none;" title="Google Account & Drive Settings">
                 <img id="user-avatar" class="user-avatar" src="" alt="Google User">
                 <span id="user-name" class="user-name">User</span>
+                <button type="button" id="btn-toggle-username" class="btn-toggle-username" title="Hide name" aria-label="Toggle name visibility">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+                </button>
             </div>
 
             <!-- Sign Out Button in Header (shown when logged in) -->
@@ -258,6 +254,16 @@
                     </span>
                     <span class="sidebar-nav-label">All Notes</span>
                     <span class="sidebar-nav-count" id="sidebar-all-notes-count">0</span>
+                </div>
+                <div class="sidebar-nav-item" id="nav-trash" title="Local Trash (Auto-deletes after 30 days)">
+                    <span class="sidebar-nav-icon">
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                            <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                            <line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>
+                        </svg>
+                    </span>
+                    <span class="sidebar-nav-label">Trash</span>
+                    <span class="sidebar-nav-count" id="sidebar-trash-count">0</span>
                 </div>
             </div>
 
@@ -345,6 +351,42 @@
                             <span class="keep-section-badge" id="others-notes-count">0</span>
                         </div>
                         <div class="keep-grid" id="keep-grid-others"></div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Local Browser Trash View (30-day retention) -->
+            <div id="trash-view" class="all-notes-view" style="display: none;">
+                <div class="all-notes-header trash-header">
+                    <div class="all-notes-header-left">
+                        <div class="all-notes-header-icon trash-header-icon">
+                            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                                <polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+                                <line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/>
+                            </svg>
+                        </div>
+                        <div>
+                            <h1 class="all-notes-title">Trash</h1>
+                            <p class="all-notes-subtitle" id="trash-stats-subtitle">Saved locally on this browser • Auto-deletes after 30 days</p>
+                        </div>
+                    </div>
+                    <div class="all-notes-header-right trash-header-actions">
+                        <input type="text" id="trash-search-input" class="trash-search-input" placeholder="Search trash..." autocomplete="off">
+                        <button type="button" id="btn-trash-restore-all" class="btn btn-secondary" title="Restore all notes from Trash">
+                            <span>Restore All</span>
+                        </button>
+                        <button type="button" id="btn-trash-clear-all" class="btn btn-danger" title="Permanently delete all items in Trash">
+                            <span>Clear All</span>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="all-notes-scroll-area">
+                    <div id="trash-items-list" class="keep-grid"></div>
+                    <div id="trash-empty-state" class="keep-empty-state" style="display: none;">
+                        <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" style="opacity:0.55;"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>
+                        <div style="font-weight:600; color:var(--text-primary);">Trash is empty</div>
+                        <div style="font-size:0.8rem;">Deleted notes stay here locally for 30 days before permanent removal.</div>
                     </div>
                 </div>
             </div>
@@ -494,12 +536,6 @@
                             </button>
                         </div>
                         <div class="ribbon-tab-quick-tools">
-                            <button type="button" class="ribbon-quick-action-btn btn-sync-active-note-trigger" id="btn-sync-active-note" title="Sync this Note with Google Drive">
-                                <svg class="sync-active-note-svg" id="sync-active-note-svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="pointer-events: none;">
-                                    <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/>
-                                </svg>
-                                <span class="sync-active-note-text" id="sync-active-note-text" style="pointer-events: none;">Sync</span>
-                            </button>
                             <button class="ribbon-quick-action-btn" id="btn-quick-zen" onclick="toggleZenMode()" title="Focus Mode (Distraction-Free Writing)">
                                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
                                 <span>Focus</span>
@@ -1532,7 +1568,7 @@
                                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
                                     <span>Find in Note</span>
                                 </button>
-                                <button type="button" class="m-drawer-card" onclick="closeMobileToolbarDrawer(); document.getElementById('btn-drive-save')?.click();">
+                                <button type="button" class="m-drawer-card" onclick="closeMobileToolbarDrawer(); triggerDriveSave();">
                                     <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z"/><polyline points="16 16 12 12 8 16"/><line x1="12" y1="12" x2="12" y2="21"/></svg>
                                     <span>Cloud Save</span>
                                 </button>
@@ -1715,6 +1751,13 @@
             <span id="footer-stats">0 words, 0 characters</span>
         </div>
         <div class="footer-right">
+            <div id="footer-upload-progress" class="footer-upload-progress" style="display: none;">
+                <span id="footer-upload-reason" class="footer-upload-reason"></span>
+                <div class="footer-upload-bar-track">
+                    <div id="footer-upload-bar-fill" class="footer-upload-bar-fill" style="width: 0%;"></div>
+                </div>
+                <span id="footer-upload-stats" class="footer-upload-stats">0%</span>
+            </div>
             <span id="footer-sync-detail">Micro-Sync: ~0.2 KB/edit</span>
             <span class="footer-separator">|</span>
             <span id="footer-time">Ready</span>
@@ -2253,13 +2296,20 @@
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align: middle; margin-right: 6px;"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
                 Import CherryTree Notes
             </h3>
-            <p>Directly load existing CherryTree notes (<code>.ctb</code> or <code>.ctd</code>) into TreeKeep:</p>
-            <div class="form-group">
-                <label>CherryTree File Path on system:</label>
-                <input type="text" id="import-file-path" class="text-input" value="/home/kali/Documents/cherry/all.ctb">
+            <p>Import CherryTree XML (<code>.ctd</code>) or CyberNote Backup (<code>.json</code>) files directly in your browser:</p>
+            <div id="import-server-path-group">
+                <div class="form-group">
+                    <label>CherryTree File Path on local server (<code>.ctb</code> or <code>.ctd</code>):</label>
+                    <input type="text" id="import-file-path" class="text-input" value="/home/kali/Documents/cherry/all.ctb">
+                </div>
+            </div>
+            <div class="form-group" style="margin-bottom:8px;">
+                <label>Upload File (<code>.ctd</code> CherryTree XML or <code>.json</code> Backup):</label>
+                <input type="file" id="import-backup-file-input" accept=".ctd,.xml,.json,application/json,text/xml,application/xml" class="text-input" style="padding:6px;">
+                <small style="color:var(--text-muted); display:block; margin-top:4px;">Tip: Binary <code>.ctb</code> files require local server mode; export as <code>.ctd</code> in CherryTree to import on web.</small>
             </div>
             <div class="modal-actions">
-                <button id="btn-do-import" class="btn btn-primary">Start Import</button>
+                <button id="btn-do-import" class="btn btn-primary">Import from Path</button>
                 <button class="btn btn-secondary" onclick="closeImportModal()">Cancel</button>
             </div>
             <div id="import-status" class="import-status"></div>
@@ -2414,6 +2464,39 @@
 
             <div class="modal-actions sync-conflict-footer">
                 <button type="button" class="btn btn-secondary btn-sm" onclick="closeSyncConflictModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Concurrent Edit Line-by-Line Diff Conflict Modal -->
+    <div id="note-diff-conflict-modal" class="modal" style="display: none; z-index: 100020;">
+        <div class="modal-content note-diff-modal-card">
+            <div class="sync-conflict-header">
+                <div class="sync-conflict-title-wrap">
+                    <div class="sync-conflict-icon" style="color:#f9e2af; border-color:rgba(249,226,175,0.4);">
+                        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" y1="9" x2="6" y2="21"/>
+                        </svg>
+                    </div>
+                    <div>
+                        <h3 class="sync-conflict-title" id="diff-modal-title">Edit Conflict Detected</h3>
+                        <p class="sync-conflict-sub" id="diff-modal-subtitle">Another device edited this note. Review line changes below:</p>
+                    </div>
+                </div>
+                <span class="trash-days-badge" id="diff-modal-queue-badge" style="display:none;">1 of 1</span>
+            </div>
+
+            <div class="diff-legend-bar">
+                <span class="diff-legend-item diff-legend-rem">- Local / Removed line</span>
+                <span class="diff-legend-item diff-legend-add">+ Cloud / Added line</span>
+            </div>
+
+            <div id="diff-lines-container" class="diff-lines-container"></div>
+
+            <div class="modal-actions diff-modal-actions">
+                <button type="button" id="btn-diff-replace" class="btn btn-primary" title="Replace local note with Cloud version">Replace</button>
+                <button type="button" id="btn-diff-no" class="btn btn-secondary" title="Keep local note and ignore Cloud edit">No</button>
+                <button type="button" id="btn-diff-new-line" class="btn btn-success-pill" title="Keep local line and add incoming Cloud line below as a new line">New Line</button>
             </div>
         </div>
     </div>
@@ -2774,7 +2857,12 @@
                             <label>Branch Name:</label>
                             <input type="text" id="gh-branch-settings" class="text-input" value="main">
                         </div>
-                        <button class="btn btn-primary" onclick="saveGitHubSettingsFromTab()">Save & Sync to GitHub</button>
+                        <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+                            <button class="btn btn-primary" onclick="saveGitHubSettingsFromTab()">Save & Sync to GitHub</button>
+                            <button type="button" id="btn-gh-download-tab" class="btn btn-secondary"
+                                onclick="downloadFromGitHubFromTab()">Download</button>
+                        </div>
+                        <div id="gh-tab-status" class="import-status" style="margin-top:8px;"></div>
                     </div>
 
                     <!-- Tab 5: Encryption -->
@@ -2915,41 +3003,6 @@
                                         <span>Open Backup Mirror</span>
                                     </a>
                                     <button class="btn btn-sm btn-secondary" onclick="copyMirrorUrl('https://prekarshamaxx123.github.io/CyberNote/?backup=1')" style="display:inline-flex; align-items:center; gap:6px;">
-                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-                                        <span>Copy Link</span>
-                                    </button>
-                                </div>
-                            </div>
-
-                            <!-- Mirror 3: Secondary Web Mirror (cybernote.free.nf) -->
-                            <div class="mirror-card" data-domain="cybernote.free.nf">
-                                <div class="mirror-card-header">
-                                    <div class="mirror-title-row">
-                                        <div class="mirror-icon-badge" style="background:rgba(234, 179, 8, 0.12); color:#eab308;">
-                                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
-                                        </div>
-                                        <div>
-                                            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
-                                                <span class="mirror-name">cybernote.free.nf (Secondary Mirror)</span>
-                                                <span class="mirror-badge badge-warning">Alternative Free Mirror</span>
-                                            </div>
-                                            <small style="color:var(--text-muted); font-size:0.75rem;">Secondary web mirror for continuous access if other domains are restricted.</small>
-                                        </div>
-                                    </div>
-                                    <span class="mirror-current-indicator" style="display:none;">
-                                        <svg width="10" height="10" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="12" r="10"/></svg>
-                                        Current Site
-                                    </span>
-                                </div>
-                                <div class="mirror-url-box">
-                                    <code>https://cybernote.free.nf</code>
-                                </div>
-                                <div class="mirror-actions">
-                                    <a href="https://cybernote.free.nf" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" style="display:inline-flex; align-items:center; gap:6px;">
-                                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-                                        <span>Open Mirror</span>
-                                    </a>
-                                    <button class="btn btn-sm btn-secondary" onclick="copyMirrorUrl('https://cybernote.free.nf')" style="display:inline-flex; align-items:center; gap:6px;">
                                         <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
                                         <span>Copy Link</span>
                                     </button>

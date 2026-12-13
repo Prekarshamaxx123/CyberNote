@@ -9,7 +9,7 @@ const PORT = process.env.PORT || 3000;
 const HOST = '0.0.0.0';
 const DATA_DIR = path.join(__dirname, 'data');
 const DB_PATH = path.join(DATA_DIR, 'notes.db');
-const PUBLIC_DIR = process.env.PUBLIC_DIR ? path.resolve(__dirname, process.env.PUBLIC_DIR) : path.join(__dirname, 'public');
+const PUBLIC_DIR = process.env.PUBLIC_DIR ? path.resolve(__dirname, process.env.PUBLIC_DIR) : path.join(__dirname, 'full web source');
 
 if (!fs.existsSync(DATA_DIR)) {
     fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -242,8 +242,21 @@ const server = http.createServer(async (req, res) => {
                 const position = body.position !== undefined ? body.position : posRow.next_pos;
 
                 const stmt = db.prepare(`
-                    INSERT INTO nodes (id, parent_id, title, content, icon, tags, color, position, is_expanded, is_pinned, is_readonly, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    INSERT INTO nodes (id, parent_id, title, content, icon, tags, color, position, is_expanded, is_pinned, is_readonly, deleted, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 0, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        parent_id = excluded.parent_id,
+                        title = excluded.title,
+                        content = excluded.content,
+                        icon = excluded.icon,
+                        tags = excluded.tags,
+                        color = excluded.color,
+                        position = excluded.position,
+                        is_expanded = 1,
+                        is_pinned = excluded.is_pinned,
+                        is_readonly = excluded.is_readonly,
+                        deleted = 0,
+                        updated_at = excluded.updated_at
                 `);
                 stmt.run(id, parent_id, title, content, icon, tags, color, position, is_pinned, is_readonly, now, now);
 
