@@ -1419,7 +1419,7 @@ body {
     cursor: pointer;
     user-select: none;
     -webkit-user-select: none;
-    -webkit-user-drag: element;
+    -webkit-user-drag: none;
     touch-action: pan-y;
     border-radius: 20px;
     margin: 2px 10px;
